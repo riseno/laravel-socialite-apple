@@ -1,0 +1,14 @@
+[package]
+name = "laravel-socialite-apple"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Sign in with Apple driver for Laravel Rust social login."
+license = "MIT"
+readme = "README.md"
+keywords = ["laravel", "socialite", "oauth", "apple", "auth"]
+categories = ["web-programming", "authentication"]
+publish = false
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false }
