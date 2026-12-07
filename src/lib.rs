@@ -16,7 +16,8 @@ use laravel::config::{Config, Env, Section};
 use laravel::container::Registrar;
 use laravel::cookie::{Cookie, SameSite};
 use laravel::foundation::ServiceProvider;
-use laravel::http::{Redirect, client};
+use laravel::http::{Method, Next, Redirect, Request, Response, client};
+use laravel::session::Session;
 use laravel::time::{SignedDuration, ToSpan};
 use laravel::validation::ValidRequest;
 use ring::rand::SystemRandom;
@@ -24,15 +25,20 @@ use ring::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, RSA_PKCS1_2048_8192_SHA256,
     RsaPublicKeyComponents,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
+use url::{Position, Url};
 
 /// Provider name, and the prefix of the `APPLE_*` variables.
 pub const PROVIDER: &str = "apple";
 
-/// The cookie that carries a login's state and nonce through Apple's cross-site POST.
+/// The cookie that carries a login's state, nonce, and intended page through Apple's cross-site
+/// POST.
 pub const COOKIE: &str = "apple_login";
+
+/// The session key that `Redirect::intended` reads. The framework doesn't export it.
+const INTENDED: &str = "url.intended";
 
 /// Apple's issuer, which is also the client secret's audience.
 const ISSUER: &str = "https://appleid.apple.com";
@@ -92,6 +98,12 @@ impl AppleConfig {
                 .unwrap_or("/auth/apple/callback"),
         )
     }
+
+    fn callback_path(&self) -> Option<String> {
+        Url::parse(&self.callback_url())
+            .ok()
+            .map(|url| url.path().to_owned())
+    }
 }
 
 impl fmt::Debug for AppleConfig {
@@ -106,7 +118,7 @@ impl fmt::Debug for AppleConfig {
     }
 }
 
-/// Registers [`Apple`] under [`PROVIDER`].
+/// Registers [`Apple`] under [`PROVIDER`], and adds [`forget_login`] to the `web` group.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AppleServiceProvider;
 
@@ -117,32 +129,50 @@ impl ServiceProvider for AppleServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.social().extend(PROVIDER, |_config| Apple);
+        app.middleware().web(|web| {
+            web.append(forget_login);
+        });
     }
+}
+
+/// What [`COOKIE`] carries from [`redirect`] to [`callback`].
+#[derive(Serialize, Deserialize)]
+struct Login {
+    state: String,
+    nonce: String,
+    /// The page `Redirect::intended` would have returned to in the session that started the login.
+    intended: Option<String>,
 }
 
 /// Sends the user to Apple to log in, asking for their name and email address.
 ///
 /// Apple posts its answer to the callback URL as a form from another site, and the browser leaves
-/// the `SameSite=Lax` session cookie off that POST. So the login's state and nonce travel in
-/// [`COOKIE`] instead: `SameSite=None` and `Secure` so the POST carries it, encrypted by the `web`
-/// group, and gone after 15 minutes.
+/// the `SameSite=Lax` session cookie off that POST. So the login's state and nonce, and the page
+/// `Redirect::intended` would return to, travel in [`COOKIE`] instead: `SameSite=None` and
+/// `Secure` so the POST carries it, encrypted by the `web` group, and gone after 15 minutes.
 ///
 /// # Errors
 ///
 /// Fails with [`social::Error::NotConfigured`] until every [`AppleConfig`] variable is set and the
 /// key can sign a client secret.
-pub async fn redirect() -> laravel::Result<Redirect> {
+pub async fn redirect(session: Session) -> laravel::Result<Redirect> {
     let config = laravel::config();
     let apple = config.section::<AppleConfig>();
     // Find a broken key now rather than after the user has signed in at Apple.
     ClientSecret::mint(apple)?;
 
-    let state = laravel::str::random(40);
-    let nonce = laravel::str::random(40);
-    let login = Cookie::new(COOKIE, format!("{state}.{nonce}"))
-        .max_age(15.minutes())
-        .same_site(SameSite::None)
-        .secure(true);
+    let login = Login {
+        state: laravel::str::random(40),
+        nonce: laravel::str::random(40),
+        intended: session.get(INTENDED),
+    };
+    let cookie = Cookie::new(
+        COOKIE,
+        serde_json::to_string(&login).expect("a login serializes"),
+    )
+    .max_age(15.minutes())
+    .same_site(SameSite::None)
+    .secure(true);
 
     Ok(Redirect::to(Apple.authorize_url())
         .with_query([
@@ -152,10 +182,10 @@ pub async fn redirect() -> laravel::Result<Redirect> {
             ("scope", &Apple.scopes().join(" ")),
             // Apple requires a form POST whenever scopes are requested.
             ("response_mode", "form_post"),
-            ("state", &state),
-            ("nonce", &nonce),
+            ("state", &login.state),
+            ("nonce", &login.nonce),
         ])
-        .with_cookie(login))
+        .with_cookie(cookie))
 }
 
 /// Apple's cross-site `application/x-www-form-urlencoded` callback body.
@@ -211,6 +241,11 @@ impl Callback {
 /// Apple's keys, and its issuer, audience, expiry, and nonce. The name is only there on the user's
 /// first authorization, so store it then.
 ///
+/// The session is a new one, since the POST didn't carry the old session's cookie, so `callback`
+/// puts the old session's intended page back into it when that page is on this site. Then
+/// `Redirect::intended` works after `auth.login` as it does for other logins. [`forget_login`]
+/// expires [`COOKIE`] on the response.
+///
 /// # Errors
 ///
 /// Fails with [`social::Error::Denied`] when the user cancelled at Apple,
@@ -219,15 +254,25 @@ impl Callback {
 /// Apple reports an error or its response fails verification.
 pub async fn callback(input: ValidRequest<Callback>) -> Result<Identity, social::Error> {
     let (form, request) = input.into_parts();
-    let code = form.code()?;
-    let nonce = request
+    let login = request
         .cookie(COOKIE)
-        .and_then(|login| {
-            let (state, nonce) = login.split_once('.')?;
-            let posted = form.state.as_deref()?;
-            bool::from(posted.as_bytes().ct_eq(state.as_bytes())).then(|| nonce.to_owned())
+        .and_then(|login| serde_json::from_str::<Login>(&login).ok());
+    let intended = login
+        .as_ref()
+        .and_then(|login| same_origin_path(login.intended.as_deref()?, &laravel::url::to("/")));
+    if let (Some(path), Ok(session)) = (intended, request.session()) {
+        session.put(INTENDED, path);
+    }
+
+    let code = form.code()?;
+    let nonce = login
+        .filter(|login| {
+            form.state
+                .as_deref()
+                .is_some_and(|posted| bool::from(posted.as_bytes().ct_eq(login.state.as_bytes())))
         })
-        .ok_or(social::Error::InvalidState)?;
+        .ok_or(social::Error::InvalidState)?
+        .nonce;
 
     let config = laravel::config();
     let apple = config.section::<AppleConfig>();
@@ -268,6 +313,32 @@ pub async fn callback(input: ValidRequest<Callback>) -> Result<Identity, social:
         },
         raw: claims,
     })
+}
+
+/// Expires [`COOKIE`] on the response to Apple's callback, whether the login worked or not, so a
+/// login's state and nonce are used once. [`AppleServiceProvider`] adds it to the `web` group.
+#[laravel::http::middleware]
+pub async fn forget_login(apple: Section<AppleConfig>, request: Request, next: Next) -> Response {
+    let callback = *request.method() == Method::POST
+        && request.cookie(COOKIE).is_some()
+        && apple.callback_path().as_deref() == Some(request.path());
+    let response = next.run(request).await;
+
+    if callback {
+        response.without_cookie(COOKIE)
+    } else {
+        response
+    }
+}
+
+/// `url` as a path, query, and fragment when it's on `origin`'s site, or `None`, so the intended
+/// page can't send the user elsewhere. The URL parser reads `//host`, backslashes, and tabs as a
+/// browser would.
+fn same_origin_path(url: &str, origin: &str) -> Option<String> {
+    let base = Url::parse(origin).ok()?;
+    let url = base.join(url).ok()?;
+
+    (url.origin() == base.origin()).then(|| url[Position::BeforePath..].to_owned())
 }
 
 /// Whether the user shared an Apple private relay address rather than their own.
@@ -554,6 +625,29 @@ mod tests {
             form("state=abc").code(),
             Err(social::Error::InvalidState)
         ));
+    }
+
+    #[test]
+    fn only_pages_on_this_site_are_intended() {
+        let origin = "http://localhost/";
+        let path = |url| same_origin_path(url, origin);
+
+        assert_eq!(
+            path("http://localhost/billing?tab=invoices").as_deref(),
+            Some("/billing?tab=invoices")
+        );
+        assert_eq!(path("/billing#plans").as_deref(), Some("/billing#plans"));
+        for elsewhere in [
+            "https://evil.example/phish",
+            "https://localhost/billing",
+            "http://localhost.evil.example/",
+            "//evil.example/phish",
+            "/\\evil.example/phish",
+            "/\t/evil.example/phish",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(path(elsewhere), None, "{elsewhere}");
+        }
     }
 
     #[test]

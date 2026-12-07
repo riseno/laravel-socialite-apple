@@ -67,7 +67,7 @@ pub async fn apple_callback(auth: Auth<User>, input: ValidRequest<Callback>) -> 
     };
     auth.login(&user).remember(true).await?;
 
-    Ok(redirect!(dashboard::show))
+    Ok(Redirect::intended(dashboard::show, ()))
 }
 ```
 
@@ -77,9 +77,11 @@ Apple sends the user's name only on their first authorization, so store `profile
 
 The browser leaves the `SameSite=Lax` session cookie off Apple's cross-site POST, so the session can't hold the login's state. `redirect` puts the state and nonce in an `apple_login` cookie instead: encrypted by the `web` group, `HttpOnly`, `SameSite=None; Secure` so the POST carries it, and expiring after 15 minutes. `callback` checks the posted `state` against it and the ID token's `nonce` against it.
 
-That state check takes the place of the CSRF token Apple can't send, which is why the callback route skips `PreventRequestForgery`. Keep the route in the `web` group so `EncryptCookies` can read the cookie and `auth.login` has a session.
+That state check takes the place of the CSRF token Apple can't send, which is why the callback route skips `PreventRequestForgery`. Keep both routes in the `web` group so `EncryptCookies` can read the cookie and they have a session.
 
-The callback runs in a new session, since the old session cookie didn't come along. Anything the application stored in the session before sending the user to Apple, such as the intended URL, isn't there.
+The callback runs in a new session, since the old session cookie didn't come along. So the cookie also carries the page `Redirect::intended` would have returned to, and `callback` puts it into the new session, as long as it's a page on your site. `Redirect::intended` then works after `auth.login` as it does for any other login. Anything else the application stored in the old session isn't there.
+
+You don't need to clear the cookie. `AppleServiceProvider` adds the `forget_login` middleware to the `web` group, and it expires `apple_login` on the response to Apple's callback, whether the login worked or failed. To manage the cookie yourself, remove the middleware in `src/app.rs` with `web.remove::<laravel_socialite_apple::forget_login>()`.
 
 ## Testing
 

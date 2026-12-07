@@ -8,6 +8,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::client;
 use laravel::http::middleware::PreventRequestForgery;
+use laravel::session::Session;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
@@ -26,20 +27,29 @@ const NOW: i64 = 1_800_000_000;
 /// TEST ONLY: the throwaway key behind the faked Apple JWKS.
 const APPLE_RSA_KEY: &str = include_str!("fixtures/test-only-rsa.pem");
 
-async fn callback(input: ValidRequest<Callback>) -> laravel::Result<Response> {
+/// The callback an application writes: `auth.login` regenerates the session, and the user goes on
+/// to the page they wanted. The identity is flashed for the tests to read.
+async fn callback(session: Session, input: ValidRequest<Callback>) -> laravel::Result<Redirect> {
     let user = laravel_socialite_apple::callback(input).await?;
+    session.regenerate()?;
 
-    Ok(Json(json!({
-        "provider": user.provider,
-        "id": user.id,
-        "name": user.name,
-        "verified_email": user.verified_email(),
-        "private_email": laravel_socialite_apple::is_private_email(&user),
-        "access": user.token.access,
-        "refresh": user.token.refresh,
-        "expires_at": user.token.expires_at.map(|expires_at| expires_at.as_second()),
-    }))
-    .into_response())
+    Ok(Redirect::intended(dashboard, ()).with(
+        "identity",
+        json!({
+            "provider": user.provider,
+            "id": user.id,
+            "name": user.name,
+            "verified_email": user.verified_email(),
+            "private_email": laravel_socialite_apple::is_private_email(&user),
+            "access": user.token.access,
+            "refresh": user.token.refresh,
+            "expires_at": user.token.expires_at.map(|expires_at| expires_at.as_second()),
+        }),
+    ))
+}
+
+async fn dashboard() -> &'static str {
+    "Dashboard"
 }
 
 fn configure(private_key: &str) -> ApplicationBuilder {
@@ -56,6 +66,7 @@ fn configure(private_key: &str) -> ApplicationBuilder {
         })
         .with_routing(|routing, _| {
             routing.web(|route| {
+                route.get("/dashboard", dashboard);
                 route.get("/auth/apple/redirect", laravel_socialite_apple::redirect);
                 route
                     .post("/auth/apple/callback", callback)
@@ -163,9 +174,10 @@ fn fake_apple(id_token: String) -> client::HttpFake {
         .prevent_stray_requests()
 }
 
-/// Visits the redirect route, and returns its response with the authorization URL's query.
-async fn start(app: &Application) -> (TestResponse, HashMap<String, String>) {
-    let response = app.get("/auth/apple/redirect").await;
+/// Visits the redirect route from a session holding `session`, and returns its response with the
+/// authorization URL's query.
+async fn start(app: &Application, session: Value) -> (TestResponse, HashMap<String, String>) {
+    let response = app.get("/auth/apple/redirect").with_session(session).await;
     let location = response
         .header("location")
         .expect("the redirect has a location");
@@ -198,7 +210,7 @@ async fn users_sign_in_with_apple() {
     let app = configure(&p8).create();
     app.travel_to(Timestamp::from_second(NOW).unwrap());
     app.scope(async || {
-        let (started, query) = start(&app).await;
+        let (started, query) = start(&app, json!({})).await;
 
         assert!(
             started
@@ -248,17 +260,21 @@ async fn users_sign_in_with_apple() {
         ];
         post_callback(&app, &started, &form)
             .await
-            .assert_ok()
-            .assert_exact_json(json!({
-                "provider": "apple",
-                "id": "001234.5f3a.0042",
-                "name": "Ada Lovelace",
-                "verified_email": "ada@privaterelay.appleid.com",
-                "private_email": true,
-                "access": "a.apple",
-                "refresh": "r.apple",
-                "expires_at": NOW + 3600,
-            }));
+            .assert_redirect_to("/dashboard")
+            .assert_session_has(
+                "identity",
+                json!({
+                    "provider": "apple",
+                    "id": "001234.5f3a.0042",
+                    "name": "Ada Lovelace",
+                    "verified_email": "ada@privaterelay.appleid.com",
+                    "private_email": true,
+                    "access": "a.apple",
+                    "refresh": "r.apple",
+                    "expires_at": NOW + 3600,
+                }),
+            )
+            .assert_cookie_expired(COOKIE);
 
         http.assert_sent(|request| {
             let form = request.data();
@@ -281,7 +297,7 @@ async fn users_sign_in_with_apple() {
         });
 
         // Later logins post no `user`, so there is no name.
-        let (started, query) = start(&app).await;
+        let (started, query) = start(&app, json!({})).await;
         let _http = fake_apple(id_token(&claims(&query["nonce"])));
         let form = [
             ("state", query["state"].clone()),
@@ -289,15 +305,15 @@ async fn users_sign_in_with_apple() {
         ];
         post_callback(&app, &started, &form)
             .await
-            .assert_ok()
-            .assert_json_path("name", Value::Null);
+            .assert_session_where("identity", |identity: Value| identity["name"].is_null());
     })
     .await;
 }
 
-/// Signs in after `change` edits the posted form and the ID token's claims, and `sign` signs
-/// those claims.
+/// Signs in from a session holding `session`, after `change` edits the posted form and the ID
+/// token's claims, and `sign` signs those claims.
 async fn attempt(
+    session: Value,
     change: impl FnOnce(&mut Vec<(&'static str, String)>, &mut Value),
     sign: fn(&Value) -> String,
 ) -> TestResponse {
@@ -305,7 +321,7 @@ async fn attempt(
     let app = configure(&p8).create();
     app.travel_to(Timestamp::from_second(NOW).unwrap());
     app.scope(async || {
-        let (started, query) = start(&app).await;
+        let (started, query) = start(&app, session).await;
         let mut form = vec![
             ("state", query["state"].clone()),
             ("code", "c0de".to_owned()),
@@ -321,9 +337,30 @@ async fn attempt(
 
 #[tokio::test]
 async fn a_state_from_another_login_is_refused() {
-    attempt(|form, _| form[0].1 = "not-this-login".to_owned(), id_token)
+    attempt(
+        json!({}),
+        |form, _| form[0].1 = "not-this-login".to_owned(),
+        id_token,
+    )
+    .await
+    .assert_status(403)
+    .assert_cookie_expired(COOKIE);
+}
+
+#[tokio::test]
+async fn users_return_to_the_page_they_wanted() {
+    let session = json!({ "url": { "intended": "http://localhost/billing?tab=invoices" } });
+    attempt(session, |_, _| {}, id_token)
         .await
-        .assert_status(403);
+        .assert_redirect_to("/billing?tab=invoices");
+}
+
+#[tokio::test]
+async fn an_intended_page_on_another_site_is_ignored() {
+    let session = json!({ "url": { "intended": "https://evil.example/phish" } });
+    attempt(session, |_, _| {}, id_token)
+        .await
+        .assert_redirect_to("/dashboard");
 }
 
 #[tokio::test]
@@ -344,6 +381,7 @@ async fn a_callback_without_the_login_cookie_is_refused() {
 #[tokio::test]
 async fn a_token_for_another_nonce_is_refused() {
     attempt(
+        json!({}),
         |_, claims| claims["nonce"] = json!("another-login"),
         id_token,
     )
@@ -354,6 +392,7 @@ async fn a_token_for_another_nonce_is_refused() {
 #[tokio::test]
 async fn a_token_for_another_audience_is_refused() {
     attempt(
+        json!({}),
         |_, claims| claims["aud"] = json!("com.example.other"),
         id_token,
     )
@@ -363,7 +402,7 @@ async fn a_token_for_another_audience_is_refused() {
 
 #[tokio::test]
 async fn an_expired_token_is_refused() {
-    attempt(|_, claims| claims["exp"] = json!(NOW), id_token)
+    attempt(json!({}), |_, claims| claims["exp"] = json!(NOW), id_token)
         .await
         .assert_status(502);
 }
@@ -371,6 +410,7 @@ async fn an_expired_token_is_refused() {
 #[tokio::test]
 async fn a_token_from_another_issuer_is_refused() {
     attempt(
+        json!({}),
         |_, claims| claims["iss"] = json!("https://appleid.example.com"),
         id_token,
     )
@@ -388,12 +428,15 @@ async fn a_tampered_token_is_refused() {
         forged["sub"] = json!("someone-else");
         format!("{header}.{}.{signature}", encode(&forged))
     };
-    attempt(|_, _| {}, forge).await.assert_status(502);
+    attempt(json!({}), |_, _| {}, forge)
+        .await
+        .assert_status(502);
 }
 
 #[tokio::test]
 async fn a_cancelled_login_is_denied() {
     attempt(
+        json!({}),
         |form, _| form[1] = ("error", "user_cancelled_authorize".to_owned()),
         id_token,
     )
