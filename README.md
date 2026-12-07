@@ -2,8 +2,6 @@
 
 Sign in with Apple for [Laravel Rust social login](https://laravel.com/rust/docs/social-login). This crate is a [`Driver`](https://docs.rs/laravel-rust/0.2.0/laravel/auth/social/trait.Driver.html) on the framework's existing extension point. [`laravel-socialite-providers` 0.2.0](https://crates.io/crates/laravel-socialite-providers/0.2.0) covers the other providers and omits Apple.
 
-Scaffold only. The Apple protocol is not implemented. The public stubs are the authorization start, the cross-site form POST callback, a per-request ES256 JWT client secret, and the social identity the session login already consumes.
-
 Requires Rust 1.99 or newer and `laravel-rust` 0.2.0.
 
 ```rust
@@ -14,9 +12,80 @@ Application::configure().with_providers(|providers| {
 });
 ```
 
-Register `POST /auth/apple/callback` with `laravel_socialite_apple::callback`. Apple posts that callback as a form from another site, so the framework's GET callback does not receive it. `Identity` is `laravel::auth::social::User`.
+## Configuration
 
-Set `APPLE_CLIENT_ID` for the Services ID. `APPLE_TEAM_ID`, `APPLE_KEY_ID`, and `APPLE_PRIVATE_KEY` are the key [`ClientSecret::mint`] uses. Publication to crates.io is disabled.
+Create a Services ID and a Sign in with Apple key in your Apple developer account, and register your callback URL (HTTPS, not `localhost`) for the Services ID:
+
+```ini
+APPLE_CLIENT_ID=com.example.web     # the Services ID
+APPLE_TEAM_ID=ABCDE12345
+APPLE_KEY_ID=FGHIJ67890
+APPLE_PRIVATE_KEY=/path/to/AuthKey_FGHIJ67890.p8   # or the PEM contents
+APPLE_REDIRECT_URI=/auth/apple/callback            # optional, this is the default
+```
+
+There is no `APPLE_CLIENT_SECRET`. Each token request gets a fresh ES256 JWT, signed with the key and valid for five minutes. Until every variable is set and the key can sign, the Apple routes respond `404` and log which variable to fix.
+
+## Routes
+
+Apple doesn't fit `social::redirect` and `social::user`. Its callback is a form POST from `appleid.apple.com`, its token requests need a client secret signed for each request, and its ID token carries a nonce. Use this crate's `redirect` and `callback` for Apple, next to your other providers:
+
+```rust
+use laravel::auth::RedirectIfAuthenticated;
+use laravel::http::middleware::PreventRequestForgery;
+use laravel::prelude::*;
+
+use crate::http::handlers::social;
+
+pub fn routes(route: &mut Router) {
+    route.middleware(RedirectIfAuthenticated).group(|route| {
+        route.get("/auth/apple/redirect", laravel_socialite_apple::redirect);
+        route
+            .post("/auth/apple/callback", social::apple_callback)
+            .without_middleware::<PreventRequestForgery>();
+    });
+}
+```
+
+`callback` returns the same `social::User` that `social::user` does, so the rest of the [social login guide](https://laravel.com/rust/docs/social-login#logging-the-user-in) applies unchanged:
+
+```rust
+use laravel::auth::Auth;
+use laravel::auth::social;
+use laravel::validation::ValidRequest;
+use laravel_socialite_apple::Callback;
+
+pub async fn apple_callback(auth: Auth<User>, input: ValidRequest<Callback>) -> laravel::Result<Redirect> {
+    let profile = match laravel_socialite_apple::callback(input).await {
+        Ok(profile) => profile,
+        Err(social::Error::Denied) => return Ok(redirect!(login::show)),
+        Err(error) => return Err(error.into()),
+    };
+
+    let Some(user) = find_or_create_user(&profile).await? else {
+        return Ok(redirect!(login::show).with("status", "We couldn't confirm your email address."));
+    };
+    auth.login(&user).remember(true).await?;
+
+    Ok(redirect!(dashboard::show))
+}
+```
+
+Apple sends the user's name only on their first authorization, so store `profile.name` when you create the account. `laravel_socialite_apple::is_private_email(&profile)` tells you whether the address is an Apple private relay address.
+
+## The cross-site callback
+
+The browser leaves the `SameSite=Lax` session cookie off Apple's cross-site POST, so the session can't hold the login's state. `redirect` puts the state and nonce in an `apple_login` cookie instead: encrypted by the `web` group, `HttpOnly`, `SameSite=None; Secure` so the POST carries it, and expiring after 15 minutes. `callback` checks the posted `state` against it and the ID token's `nonce` against it.
+
+That state check takes the place of the CSRF token Apple can't send, which is why the callback route skips `PreventRequestForgery`. Keep the route in the `web` group so `EncryptCookies` can read the cookie and `auth.login` has a session.
+
+The callback runs in a new session, since the old session cookie didn't come along. Anything the application stored in the session before sending the user to Apple, such as the intended URL, isn't there.
+
+## Testing
+
+`social::fake()` doesn't cover Apple's routes. Fake Apple's token and key endpoints with `client::fake()` instead, as `tests/apple.rs` does.
+
+Publication to crates.io is disabled.
 
 ## License
 

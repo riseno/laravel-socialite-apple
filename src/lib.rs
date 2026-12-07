@@ -1,21 +1,41 @@
 //! Sign in with Apple on Laravel Rust's social login.
 //!
 //! [`Apple`] is a [`Driver`](laravel::auth::social::Driver) registered as `apple` by
-//! [`AppleServiceProvider`]. The framework still owns state, PKCE, and session login.
-//! Apple's own pieces are stubs: the authorization start asks for a cross-site form POST,
-//! [`callback`] accepts that POST, and [`ClientSecret::mint`] is the ES256 JWT minted for
-//! one token request. [`Identity`] is the [`social::User`](laravel::auth::social::User) the
-//! current session login already consumes.
+//! [`AppleServiceProvider`]. Apple's login doesn't fit `social::redirect` and `social::user`: it
+//! posts the callback as a cross-site form, authenticates each token request with a freshly
+//! signed ES256 JWT ([`ClientSecret`]), and binds the ID token to a `nonce`. So [`redirect`]
+//! starts the login, and [`callback`] finishes it with the [`Identity`] the session login
+//! consumes, which is [`social::User`](laravel::auth::social::User).
 
-use laravel::auth::social::{self, Driver, Profile, Tokens};
+use std::fmt;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use laravel::auth::social::{self, Driver, Email, Profile, Provider, Token, Tokens};
 use laravel::config::{Config, Env, Section};
 use laravel::container::Registrar;
+use laravel::cookie::{Cookie, SameSite};
 use laravel::foundation::ServiceProvider;
-use laravel::http::Redirect;
-use laravel::prelude::Valid;
+use laravel::http::{Redirect, client};
+use laravel::time::{SignedDuration, ToSpan};
+use laravel::validation::ValidRequest;
+use ring::rand::SystemRandom;
+use ring::signature::{
+    ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, RSA_PKCS1_2048_8192_SHA256,
+    RsaPublicKeyComponents,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 
-/// Provider name for `social::redirect("apple")` and `APPLE_CLIENT_ID`.
+/// Provider name, and the prefix of the `APPLE_*` variables.
 pub const PROVIDER: &str = "apple";
+
+/// The cookie that carries a login's state and nonce through Apple's cross-site POST.
+pub const COOKIE: &str = "apple_login";
+
+/// Apple's issuer, which is also the client secret's audience.
+const ISSUER: &str = "https://appleid.apple.com";
 
 /// Sign in with Apple. Register it with [`AppleServiceProvider`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -23,33 +43,67 @@ pub struct Apple;
 
 impl Driver for Apple {
     fn authorize_url(&self) -> String {
-        todo!("Apple authorization URL")
+        format!("{ISSUER}/auth/authorize")
     }
 
     fn token_url(&self) -> String {
-        todo!("Apple token URL")
+        format!("{ISSUER}/auth/token")
     }
 
     fn scopes(&self) -> &[&str] {
-        todo!("Apple scopes")
+        &["name", "email"]
     }
 
     async fn user(&self, _tokens: &Tokens<'_>) -> Result<Profile, social::Error> {
-        todo!("Apple profile from the identity token")
+        // `social::user` reads a GET callback and sends a fixed client secret; Apple needs neither.
+        Err(social::Error::Provider(
+            "Sign in with Apple finishes in `laravel_socialite_apple::callback`, not `social::user`".to_owned(),
+        ))
     }
 }
 
-/// Team, key, and private key used to mint the client secret.
+/// The Services ID, its callback URL, and the key that signs the client secret.
 ///
-/// The Services ID stays `APPLE_CLIENT_ID`, which social login reads itself.
-#[derive(Debug, Clone, Section)]
+/// The client ID and callback URL read the variables a built-in provider's client reads. Apple has
+/// no `APPLE_CLIENT_SECRET`: [`ClientSecret::mint`] signs one with the team's key instead.
+#[derive(Clone, Section)]
 pub struct AppleConfig {
+    /// The Services ID.
+    #[env("APPLE_CLIENT_ID", default = "")]
+    pub client_id: String,
+    /// The callback URL registered for the Services ID. A path is relative to the application's
+    /// URL. When it's `None`, the callback URL is `/auth/apple/callback`.
+    #[env("APPLE_REDIRECT_URI")]
+    pub redirect_uri: Option<String>,
     #[env("APPLE_TEAM_ID", default = "")]
     pub team_id: String,
     #[env("APPLE_KEY_ID", default = "")]
     pub key_id: String,
+    /// The `.p8` key's PEM contents, or the path of the `.p8` file.
     #[env("APPLE_PRIVATE_KEY", default = "")]
     pub private_key: String,
+}
+
+impl AppleConfig {
+    fn callback_url(&self) -> String {
+        laravel::url::to(
+            self.redirect_uri
+                .as_deref()
+                .unwrap_or("/auth/apple/callback"),
+        )
+    }
+}
+
+impl fmt::Debug for AppleConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppleConfig")
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("team_id", &self.team_id)
+            .field("key_id", &self.key_id)
+            .field("private_key", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Registers [`Apple`] under [`PROVIDER`].
@@ -66,14 +120,42 @@ impl ServiceProvider for AppleServiceProvider {
     }
 }
 
-/// Starts Sign in with Apple.
+/// Sends the user to Apple to log in, asking for their name and email address.
 ///
-/// The authorization URL must use `response_mode=form_post`. Apple then posts the
-/// callback as a cross-site form instead of a redirect the framework's GET callback can read.
+/// Apple posts its answer to the callback URL as a form from another site, and the browser leaves
+/// the `SameSite=Lax` session cookie off that POST. So the login's state and nonce travel in
+/// [`COOKIE`] instead: `SameSite=None` and `Secure` so the POST carries it, encrypted by the `web`
+/// group, and gone after 15 minutes.
+///
+/// # Errors
+///
+/// Fails with [`social::Error::NotConfigured`] until every [`AppleConfig`] variable is set and the
+/// key can sign a client secret.
 pub async fn redirect() -> laravel::Result<Redirect> {
-    // `response_mode` is not a parameter social login sets itself, so the driver may ask for it.
-    let _pending = social::provider(PROVIDER).with([("response_mode", "form_post")]);
-    todo!("redirect the session to Apple")
+    let config = laravel::config();
+    let apple = config.section::<AppleConfig>();
+    // Find a broken key now rather than after the user has signed in at Apple.
+    ClientSecret::mint(apple)?;
+
+    let state = laravel::str::random(40);
+    let nonce = laravel::str::random(40);
+    let login = Cookie::new(COOKIE, format!("{state}.{nonce}"))
+        .max_age(15.minutes())
+        .same_site(SameSite::None)
+        .secure(true);
+
+    Ok(Redirect::to(Apple.authorize_url())
+        .with_query([
+            ("client_id", apple.client_id.as_str()),
+            ("redirect_uri", &apple.callback_url()),
+            ("response_type", "code"),
+            ("scope", &Apple.scopes().join(" ")),
+            // Apple requires a form POST whenever scopes are requested.
+            ("response_mode", "form_post"),
+            ("state", &state),
+            ("nonce", &nonce),
+        ])
+        .with_cookie(login))
 }
 
 /// Apple's cross-site `application/x-www-form-urlencoded` callback body.
@@ -86,6 +168,7 @@ pub struct Callback {
     pub state: Option<String>,
     #[serde(default)]
     pub code: Option<String>,
+    /// Not used: [`callback`] verifies the ID token that the code is exchanged for instead.
     #[serde(default)]
     pub id_token: Option<String>,
     /// JSON string Apple sends only on the first authorization.
@@ -95,23 +178,292 @@ pub struct Callback {
     pub error: Option<String>,
 }
 
-/// Accepts Apple's form POST and returns the identity the session login consumes.
-pub async fn callback(Valid(_form): Valid<Callback>) -> laravel::Result<Identity> {
-    todo!("map Apple's form POST onto a social user")
+impl Callback {
+    /// The authorization code, or why Apple didn't send one.
+    fn code(&self) -> Result<&str, social::Error> {
+        match (&self.error, &self.code) {
+            (Some(error), _) if error == "user_cancelled_authorize" => Err(social::Error::Denied),
+            (Some(error), _) => Err(social::Error::Provider(format!(
+                "Apple returned `{error}` to the callback"
+            ))),
+            (None, Some(code)) => Ok(code),
+            (None, None) => Err(social::Error::InvalidState),
+        }
+    }
+
+    /// The name from the `user` JSON, which Apple posts on the first authorization only.
+    fn name(&self) -> Option<String> {
+        let user: Value = serde_json::from_str(self.user.as_deref()?).ok()?;
+        let name = ["firstName", "lastName"]
+            .map(|part| user["name"][part].as_str().unwrap_or_default().trim())
+            .join(" ");
+        let name = name.trim();
+
+        (!name.is_empty()).then(|| name.to_owned())
+    }
 }
 
-/// ES256 JWT used as Apple's client secret. Mint a new one for each token request.
-#[derive(Debug, Clone)]
+/// Finishes the login that [`redirect`] started, from the form Apple posts, and returns the user
+/// for the session login.
+///
+/// The posted `state` must match [`COOKIE`]. The code is then exchanged with a fresh
+/// [`ClientSecret`], and the ID token Apple returns is checked: its RS256 signature against
+/// Apple's keys, and its issuer, audience, expiry, and nonce. The name is only there on the user's
+/// first authorization, so store it then.
+///
+/// # Errors
+///
+/// Fails with [`social::Error::Denied`] when the user cancelled at Apple,
+/// [`social::Error::InvalidState`] when the form doesn't belong to a login this browser started,
+/// [`social::Error::NotConfigured`] as [`redirect`] does, and [`social::Error::Provider`] when
+/// Apple reports an error or its response fails verification.
+pub async fn callback(input: ValidRequest<Callback>) -> Result<Identity, social::Error> {
+    let (form, request) = input.into_parts();
+    let code = form.code()?;
+    let nonce = request
+        .cookie(COOKIE)
+        .and_then(|login| {
+            let (state, nonce) = login.split_once('.')?;
+            let posted = form.state.as_deref()?;
+            bool::from(posted.as_bytes().ct_eq(state.as_bytes())).then(|| nonce.to_owned())
+        })
+        .ok_or(social::Error::InvalidState)?;
+
+    let config = laravel::config();
+    let apple = config.section::<AppleConfig>();
+    let tokens = exchange(apple, code).await?;
+    let claims = verify(&tokens.id_token, &apple.client_id, &nonce).await?;
+
+    let id = claims["sub"]
+        .as_str()
+        .filter(|sub| !sub.is_empty())
+        .ok_or_else(|| provider_error("Apple's ID token has no `sub`"))?
+        .to_owned();
+    let email = claims["email"]
+        .as_str()
+        .filter(|address| !address.is_empty())
+        .map(|address| Email {
+            address: address.to_owned(),
+            verified: flag(&claims["email_verified"]),
+        });
+    let expires_at = tokens.expires_in.and_then(|seconds| {
+        laravel::now()
+            .timestamp()
+            .checked_add(SignedDuration::from_secs(seconds))
+            .ok()
+    });
+
+    Ok(social::User {
+        provider: Provider::new(PROVIDER),
+        id,
+        name: form.name(),
+        nickname: None,
+        email,
+        avatar: None,
+        token: Token {
+            access: tokens.access_token,
+            refresh: tokens.refresh_token,
+            expires_at,
+            scopes: Vec::new(),
+        },
+        raw: claims,
+    })
+}
+
+/// Whether the user shared an Apple private relay address rather than their own.
+/// [`social::User`] has no field for it, so this reads the `is_private_email` claim in `raw`.
+pub fn is_private_email(identity: &Identity) -> bool {
+    flag(&identity.raw["is_private_email"])
+}
+
+/// Apple's token endpoint's response.
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+    id_token: String,
+}
+
+/// Exchanges the callback's code for Apple's tokens.
+async fn exchange(apple: &AppleConfig, code: &str) -> Result<TokenResponse, social::Error> {
+    let secret = ClientSecret::mint(apple)?;
+    let response = client::post(Apple.token_url())
+        .accept_json()
+        .form([
+            ("client_id", apple.client_id.as_str()),
+            ("client_secret", secret.as_str()),
+            ("code", code),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", &apple.callback_url()),
+        ])
+        .await
+        .map_err(|error| {
+            provider_error(format!("couldn't reach Apple's token endpoint: {error}"))
+        })?;
+    if !response.successful() {
+        return Err(provider_error(format!(
+            "Apple refused the token exchange with HTTP {}: {}",
+            response.status().as_u16(),
+            response.text()
+        )));
+    }
+
+    response
+        .json()
+        .map_err(|error| provider_error(format!("Apple's token response is invalid: {error}")))
+}
+
+/// Apple's ID token signing keys.
+#[derive(Deserialize)]
+struct Keys {
+    keys: Vec<Key>,
+}
+
+#[derive(Deserialize)]
+struct Key {
+    kid: String,
+    #[serde(default)]
+    n: String,
+    #[serde(default)]
+    e: String,
+}
+
+/// The claims of Apple's ID token, once its signature and claims check out.
+async fn verify(id_token: &str, client_id: &str, nonce: &str) -> Result<Value, social::Error> {
+    let invalid = || provider_error("Apple's ID token is invalid");
+    let (signed, signature) = id_token.rsplit_once('.').ok_or_else(invalid)?;
+    let (header, payload) = signed.split_once('.').ok_or_else(invalid)?;
+    let header = decode_json(header).ok_or_else(invalid)?;
+    if header["alg"] != "RS256" {
+        return Err(untrusted("alg", &header["alg"]));
+    }
+
+    // ponytail: fetches Apple's keys on every login; cache them by `kid` if logins get frequent.
+    let keys: Keys = client::get(format!("{ISSUER}/auth/keys"))
+        .accept_json()
+        .ensure_successful()
+        .await
+        .and_then(|response| response.json())
+        .map_err(|error| provider_error(format!("couldn't fetch Apple's keys: {error}")))?;
+    let key = keys
+        .keys
+        .iter()
+        .find(|key| header["kid"] == key.kid)
+        .ok_or_else(|| untrusted("kid", &header["kid"]))?;
+    let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|_| invalid());
+    RsaPublicKeyComponents {
+        n: decode(&key.n)?,
+        e: decode(&key.e)?,
+    }
+    .verify(
+        &RSA_PKCS1_2048_8192_SHA256,
+        signed.as_bytes(),
+        &decode(signature)?,
+    )
+    .map_err(|_| invalid())?;
+
+    let claims = decode_json(payload).ok_or_else(invalid)?;
+    if claims["iss"] != ISSUER {
+        return Err(untrusted("iss", &claims["iss"]));
+    }
+    if claims["aud"] != client_id {
+        return Err(untrusted("aud", &claims["aud"]));
+    }
+    let now = laravel::now().timestamp().as_second();
+    if claims["exp"].as_i64().is_none_or(|expires| expires <= now) {
+        return Err(untrusted("exp", &claims["exp"]));
+    }
+    // A token minted for another login came from a code this browser's login didn't ask for.
+    let ours = claims["nonce"]
+        .as_str()
+        .is_some_and(|claimed| bool::from(claimed.as_bytes().ct_eq(nonce.as_bytes())));
+    if !ours {
+        return Err(social::Error::InvalidState);
+    }
+
+    Ok(claims)
+}
+
+/// ES256 JWT used as Apple's client secret. Mint a new one for each token request. The `Debug`
+/// output never includes it.
+#[derive(Clone)]
 pub struct ClientSecret {
     jwt: String,
+}
+
+impl fmt::Debug for ClientSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClientSecret([redacted])")
+    }
 }
 
 impl ClientSecret {
     /// Signature algorithm Apple requires for this secret.
     pub const ALG: &'static str = "ES256";
 
-    pub fn mint(_config: &AppleConfig) -> Self {
-        todo!("mint a per-request ES256 JWT client secret")
+    /// Seconds a secret stays valid. Apple accepts up to six months, but each one signs a single
+    /// request made straight away.
+    pub const LIFETIME: i64 = 5 * 60;
+
+    /// Signs a client secret with the team's `.p8` key, valid from now for [`LIFETIME`](Self::LIFETIME).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`social::Error::NotConfigured`], and logs why, when an [`AppleConfig`] variable
+    /// is empty or the key can't be read or used.
+    pub fn mint(config: &AppleConfig) -> Result<Self, social::Error> {
+        let not_configured = |reason: String| {
+            tracing::warn!("{reason} to log in with Apple");
+            social::Error::NotConfigured(Provider::new(PROVIDER))
+        };
+        let required = [
+            &config.client_id,
+            &config.team_id,
+            &config.key_id,
+            &config.private_key,
+        ];
+        if required.iter().any(|value| value.is_empty()) {
+            return Err(not_configured(
+                "set APPLE_CLIENT_ID, APPLE_TEAM_ID, APPLE_KEY_ID, and APPLE_PRIVATE_KEY"
+                    .to_owned(),
+            ));
+        }
+        let pem = if config.private_key.contains("-----BEGIN") {
+            config.private_key.clone()
+        } else {
+            std::fs::read_to_string(&config.private_key).map_err(|error| {
+                not_configured(format!(
+                    "set APPLE_PRIVATE_KEY to a readable `.p8` file ({error})"
+                ))
+            })?
+        };
+        let rng = SystemRandom::new();
+        let key = pem_der(&pem)
+            .and_then(|der| {
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der, &rng).ok()
+            })
+            .ok_or_else(|| {
+                not_configured("set APPLE_PRIVATE_KEY to a Sign in with Apple `.p8` key".to_owned())
+            })?;
+
+        let issued_at = laravel::now().timestamp().as_second();
+        let header = encode_json(&json!({ "alg": Self::ALG, "kid": config.key_id }));
+        let claims = encode_json(&json!({
+            "iss": config.team_id,
+            "iat": issued_at,
+            "exp": issued_at + Self::LIFETIME,
+            "aud": ISSUER,
+            "sub": config.client_id,
+        }));
+        let signing_input = format!("{header}.{claims}");
+        let signature = key
+            .sign(&rng, signing_input.as_bytes())
+            .expect("the operating system couldn't provide random bytes");
+
+        Ok(Self {
+            jwt: format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature)),
+        })
     }
 
     pub fn as_str(&self) -> &str {
@@ -121,3 +473,95 @@ impl ClientSecret {
 
 /// The Apple user, as the social profile `Auth::login` is already built around.
 pub type Identity = social::User;
+
+/// Apple sends `email_verified` and `is_private_email` as either `true` or `"true"`.
+fn flag(claim: &Value) -> bool {
+    *claim == true || *claim == "true"
+}
+
+/// The DER inside a PEM block, however its lines are broken.
+fn pem_der(pem: &str) -> Option<Vec<u8>> {
+    let body: String = pem.split("-----").nth(2)?.split_whitespace().collect();
+    STANDARD.decode(body).ok()
+}
+
+fn encode_json(value: &Value) -> String {
+    URL_SAFE_NO_PAD.encode(value.to_string())
+}
+
+fn decode_json(part: &str) -> Option<Value> {
+    let json = URL_SAFE_NO_PAD.decode(part).ok()?;
+    serde_json::from_slice(&json).ok().filter(Value::is_object)
+}
+
+fn provider_error(message: impl Into<String>) -> social::Error {
+    social::Error::Provider(message.into())
+}
+
+fn untrusted(claim: &str, value: &Value) -> social::Error {
+    provider_error(format!(
+        "Apple's ID token has an unexpected `{claim}`: {value}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(body: &str) -> Callback {
+        serde_urlencoded::from_str(body).expect("the form should parse")
+    }
+
+    #[test]
+    fn the_first_authorization_posts_the_name() {
+        let callback = form(concat!(
+            "state=abc&code=c0de&id_token=eyJ.eyJ.sig",
+            r#"&user={"name":{"firstName":"Ada","lastName":"Lovelace"},"email":"ada@privaterelay.appleid.com"}"#,
+        ));
+
+        assert_eq!(callback.state.as_deref(), Some("abc"));
+        assert_eq!(callback.code().unwrap(), "c0de");
+        assert_eq!(callback.name().as_deref(), Some("Ada Lovelace"));
+    }
+
+    #[test]
+    fn later_authorizations_post_no_name() {
+        let callback = form("state=abc&code=c0de&id_token=eyJ.eyJ.sig");
+
+        assert_eq!(callback.code().unwrap(), "c0de");
+        assert_eq!(callback.name(), None);
+        assert_eq!(
+            form(r#"user={"name":{"lastName":" Lovelace "}}"#)
+                .name()
+                .as_deref(),
+            Some("Lovelace")
+        );
+        assert_eq!(form(r#"user={"email":"ada@example.com"}"#).name(), None);
+        assert_eq!(form("user=not-json").name(), None);
+    }
+
+    #[test]
+    fn errors_are_typed() {
+        assert!(matches!(
+            form("state=abc&error=user_cancelled_authorize").code(),
+            Err(social::Error::Denied)
+        ));
+        assert!(matches!(
+            form("state=abc&error=server_error").code(),
+            Err(social::Error::Provider(message)) if message.contains("server_error")
+        ));
+        assert!(matches!(
+            form("state=abc").code(),
+            Err(social::Error::InvalidState)
+        ));
+    }
+
+    #[test]
+    fn flags_are_strings_or_booleans() {
+        assert!(flag(&json!(true)));
+        assert!(flag(&json!("true")));
+        assert!(!flag(&json!(false)));
+        assert!(!flag(&json!("false")));
+        assert!(!flag(&Value::Null));
+    }
+}

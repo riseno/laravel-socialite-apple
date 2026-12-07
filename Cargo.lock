@@ -1950,7 +1950,15 @@ dependencies = [
 name = "laravel-socialite-apple"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "laravel-rust",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "subtle",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
