@@ -1,11 +1,14 @@
 name: Apple live
 
 # Checks what CI's fakes can't: Apple's real keys, Apple accepting the client secret, and the
-# newest laravel-rust release.
+# newest laravel-rust release. GitHub runs the schedule and workflow_dispatch from the default
+# branch only, so a push that changes this file runs it too.
 on:
   schedule:
     - cron: '23 5 * * 1'
   workflow_dispatch:
+  push:
+    paths: ['.github/workflows/apple-live.yml']
 
 permissions:
   contents: read
