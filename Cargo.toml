@@ -6,9 +6,9 @@ rust-version = "1.99"
 description = "Sign in with Apple driver for Laravel Rust social login."
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/riseno/laravel-socialite-apple"
 keywords = ["laravel", "socialite", "oauth", "apple", "auth"]
 categories = ["web-programming", "authentication"]
-publish = false
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false }

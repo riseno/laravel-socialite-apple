@@ -99,8 +99,6 @@ With `laravel_socialite_apple=debug` in `LOG_LEVEL`, the log follows each login:
 
 `examples/apple-login` is a small app with this README's code in it, and CI builds it. [docs/manual-test.md](docs/manual-test.md) walks through signing in to it with a real Apple ID. Each week, `.github/workflows/apple-live.yml` checks that Apple's keys parse, that Apple accepts the client secret, and that the crate builds and passes its tests on the newest `laravel-rust`.
 
-Publication to crates.io is disabled.
-
 ## License
 
 MIT. See [LICENSE](LICENSE).
