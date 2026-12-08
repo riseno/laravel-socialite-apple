@@ -1,0 +1,48 @@
+name: Apple live
+
+# Checks what CI's fakes can't: Apple's real keys, Apple accepting the client secret, and the
+# newest laravel-rust release.
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      APPLE_SECRETS_SET: ${{ secrets.APPLE_TEAM_ID != '' && secrets.APPLE_KEY_ID != '' && secrets.APPLE_CLIENT_ID != '' && secrets.APPLE_PRIVATE_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Apple's keys parse
+        run: cargo test --lib live::apples_keys_parse -- --ignored
+
+      - name: Apple accepts the client secret
+        if: ${{ !cancelled() && env.APPLE_SECRETS_SET == 'true' }}
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_CLIENT_ID: ${{ secrets.APPLE_CLIENT_ID }}
+          APPLE_PRIVATE_KEY: ${{ secrets.APPLE_PRIVATE_KEY }}
+        run: cargo test --lib live::apple_accepts_the_client_secret -- --ignored
+
+      - name: Apple client secret check skipped
+        if: ${{ env.APPLE_SECRETS_SET != 'true' }}
+        run: echo "::warning title=Apple client secret not checked::Set the APPLE_TEAM_ID, APPLE_KEY_ID, APPLE_CLIENT_ID and APPLE_PRIVATE_KEY secrets to check that Apple accepts the client secret."
+
+      # Cargo.toml pins laravel-rust exactly; this run alone moves the pin to the newest release.
+      - name: Tests pass on the newest laravel-rust
+        if: ${{ !cancelled() }}
+        run: |
+          newest=$(curl -fsS -A "$GITHUB_REPOSITORY apple-live" https://crates.io/api/v1/crates/laravel-rust | jq -r .crate.max_stable_version)
+          sed -E -i "s/(package = \"laravel-rust\", version = )\"[^\"]*\"/\1\"=$newest\"/" Cargo.toml
+          grep -qF "version = \"=$newest\"" Cargo.toml
+          echo "Testing against laravel-rust $newest"
+          cargo test

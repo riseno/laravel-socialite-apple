@@ -173,11 +173,17 @@ pub async fn redirect(session: Session) -> laravel::Result<Redirect> {
     .max_age(15.minutes())
     .same_site(SameSite::None)
     .secure(true);
+    let redirect_uri = apple.callback_url();
+    tracing::debug!(
+        redirect_uri,
+        intended = login.intended.as_deref(),
+        "Sending the user to Apple to log in"
+    );
 
     Ok(Redirect::to(Apple.authorize_url())
         .with_query([
             ("client_id", apple.client_id.as_str()),
-            ("redirect_uri", &apple.callback_url()),
+            ("redirect_uri", &redirect_uri),
             ("response_type", "code"),
             ("scope", &Apple.scopes().join(" ")),
             // Apple requires a form POST whenever scopes are requested.
@@ -257,6 +263,7 @@ pub async fn callback(input: ValidRequest<Callback>) -> Result<Identity, social:
     let login = request
         .cookie(COOKIE)
         .and_then(|login| serde_json::from_str::<Login>(&login).ok());
+    tracing::debug!(login_cookie = login.is_some(), "Apple posted the callback");
     let intended = login
         .as_ref()
         .and_then(|login| same_origin_path(login.intended.as_deref()?, &laravel::url::to("/")));
@@ -264,7 +271,9 @@ pub async fn callback(input: ValidRequest<Callback>) -> Result<Identity, social:
         session.put(INTENDED, path);
     }
 
-    let code = form.code()?;
+    let code = form
+        .code()
+        .inspect_err(|error| tracing::debug!("Apple posted no code: {error}"))?;
     let nonce = login
         .filter(|login| {
             form.state
@@ -273,10 +282,12 @@ pub async fn callback(input: ValidRequest<Callback>) -> Result<Identity, social:
         })
         .ok_or(social::Error::InvalidState)?
         .nonce;
+    tracing::debug!("The posted state matches the login cookie");
 
     let config = laravel::config();
     let apple = config.section::<AppleConfig>();
     let tokens = exchange(apple, code).await?;
+    tracing::debug!("Exchanged the code for Apple's tokens");
     let claims = verify(&tokens.id_token, &apple.client_id, &nonce).await?;
 
     let id = claims["sub"]
@@ -284,6 +295,7 @@ pub async fn callback(input: ValidRequest<Callback>) -> Result<Identity, social:
         .filter(|sub| !sub.is_empty())
         .ok_or_else(|| provider_error("Apple's ID token has no `sub`"))?
         .to_owned();
+    tracing::debug!(sub = id, "Verified Apple's ID token");
     let email = claims["email"]
         .as_str()
         .filter(|address| !address.is_empty())
@@ -325,6 +337,7 @@ pub async fn forget_login(apple: Section<AppleConfig>, request: Request, next: N
     let response = next.run(request).await;
 
     if callback {
+        tracing::debug!("Expired the login cookie");
         response.without_cookie(COOKIE)
     } else {
         response
@@ -391,6 +404,17 @@ struct Keys {
     keys: Vec<Key>,
 }
 
+impl Keys {
+    async fn fetch() -> Result<Self, social::Error> {
+        client::get(format!("{ISSUER}/auth/keys"))
+            .accept_json()
+            .ensure_successful()
+            .await
+            .and_then(|response| response.json())
+            .map_err(|error| provider_error(format!("couldn't fetch Apple's keys: {error}")))
+    }
+}
+
 #[derive(Deserialize)]
 struct Key {
     kid: String,
@@ -398,6 +422,16 @@ struct Key {
     n: String,
     #[serde(default)]
     e: String,
+}
+
+impl Key {
+    /// The RSA public key, or `None` when its parts aren't base64url.
+    fn rsa(&self) -> Option<RsaPublicKeyComponents<Vec<u8>>> {
+        Some(RsaPublicKeyComponents {
+            n: URL_SAFE_NO_PAD.decode(&self.n).ok()?,
+            e: URL_SAFE_NO_PAD.decode(&self.e).ok()?,
+        })
+    }
 }
 
 /// The claims of Apple's ID token, once its signature and claims check out.
@@ -411,28 +445,17 @@ async fn verify(id_token: &str, client_id: &str, nonce: &str) -> Result<Value, s
     }
 
     // ponytail: fetches Apple's keys on every login; cache them by `kid` if logins get frequent.
-    let keys: Keys = client::get(format!("{ISSUER}/auth/keys"))
-        .accept_json()
-        .ensure_successful()
-        .await
-        .and_then(|response| response.json())
-        .map_err(|error| provider_error(format!("couldn't fetch Apple's keys: {error}")))?;
+    let keys = Keys::fetch().await?;
     let key = keys
         .keys
         .iter()
         .find(|key| header["kid"] == key.kid)
         .ok_or_else(|| untrusted("kid", &header["kid"]))?;
-    let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|_| invalid());
-    RsaPublicKeyComponents {
-        n: decode(&key.n)?,
-        e: decode(&key.e)?,
-    }
-    .verify(
-        &RSA_PKCS1_2048_8192_SHA256,
-        signed.as_bytes(),
-        &decode(signature)?,
-    )
-    .map_err(|_| invalid())?;
+    let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| invalid())?;
+    key.rsa()
+        .ok_or_else(invalid)?
+        .verify(&RSA_PKCS1_2048_8192_SHA256, signed.as_bytes(), &signature)
+        .map_err(|_| invalid())?;
 
     let claims = decode_json(payload).ok_or_else(invalid)?;
     if claims["iss"] != ISSUER {
@@ -657,5 +680,119 @@ mod tests {
         assert!(!flag(&json!(false)));
         assert!(!flag(&json!("false")));
         assert!(!flag(&Value::Null));
+    }
+
+    /// CI builds the example app, so the code the README tells developers to copy compiles.
+    #[test]
+    fn the_readme_code_is_the_example_apps() {
+        let example: Vec<&str> = include_str!("../examples/apple-login/main.rs")
+            .lines()
+            .map(str::trim)
+            .collect();
+
+        for block in include_str!("../README.md").split("```rust\n").skip(1) {
+            let block = block.split_once("```").expect("the block ends").0;
+            let lines: Vec<&str> = block.lines().map(str::trim).collect();
+            assert!(
+                example.windows(lines.len()).any(|window| window == lines),
+                "examples/apple-login/main.rs lacks this README code:\n{block}"
+            );
+        }
+    }
+}
+
+/// Checks against Apple itself, which `.github/workflows/apple-live.yml` runs weekly.
+#[cfg(test)]
+mod live {
+    use laravel::Application;
+
+    use super::*;
+
+    /// An application that reads the `APPLE_*` variables from the environment.
+    fn app() -> Application {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(AppleServiceProvider);
+            })
+            .create()
+    }
+
+    #[tokio::test]
+    #[ignore = "fetches Apple's keys"]
+    async fn apples_keys_parse() {
+        app()
+            .scope(async || {
+                let keys = Keys::fetch().await.unwrap();
+
+                assert!(!keys.keys.is_empty(), "Apple published no keys");
+                for key in &keys.keys {
+                    let rsa = key
+                        .rsa()
+                        .unwrap_or_else(|| panic!("key {} isn't base64url", key.kid));
+                    assert!(
+                        (256..=1024).contains(&rsa.n.len()) && !rsa.e.is_empty(),
+                        "key {} isn't an RSA key that RS256 verifies with",
+                        key.kid
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "calls Apple with the APPLE_* variables"]
+    async fn apple_accepts_the_client_secret() {
+        app()
+            .scope(async || {
+                let config = laravel::config();
+                let apple = config.section::<AppleConfig>();
+                let key = &apple.private_key;
+                let secret = ClientSecret::mint(apple).unwrap_or_else(|_| {
+                    panic!(
+                        "the APPLE_* variables don't sign a client secret. APPLE_PRIVATE_KEY is a \
+                         PEM block: {}, with literal `\\n`s: {}",
+                        key.contains("-----BEGIN PRIVATE KEY-----"),
+                        key.contains("\\n"),
+                    )
+                });
+
+                // Apple looks a code up before it checks the client, so a made-up code gets
+                // `invalid_grant` whatever the secret. This grant, from Apple's TN3159, checks the
+                // client first and answers `invalid_client` when the secret, or an ID it's signed
+                // for, is wrong.
+                let response = client::post(Apple.token_url())
+                    .accept_json()
+                    .form([
+                        ("client_id", apple.client_id.as_str()),
+                        ("client_secret", secret.as_str()),
+                        ("grant_type", "client_credentials"),
+                        ("scope", "user.migration"),
+                    ])
+                    .await
+                    .unwrap();
+                let body: Value = response.json().unwrap_or_default();
+
+                let id = |value: &str| {
+                    value.len() == 10
+                        && value
+                            .bytes()
+                            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+                };
+                // The body holds an access token on success, so only its error is printed.
+                assert!(
+                    response.successful() && body["access_token"].is_string(),
+                    "Apple answered HTTP {} with error {} ({})\nAPPLE_TEAM_ID is 10 capitals and \
+                     digits: {}\nAPPLE_KEY_ID is 10 capitals and digits: {}\nAPPLE_CLIENT_ID is \
+                     reverse-DNS without the Team ID: {}",
+                    response.status().as_u16(),
+                    body["error"],
+                    body["error_description"],
+                    id(&apple.team_id),
+                    id(&apple.key_id),
+                    apple.client_id.contains('.') && !apple.client_id.starts_with(&apple.team_id),
+                );
+            })
+            .await;
     }
 }

@@ -2,14 +2,12 @@
 
 Sign in with Apple for [Laravel Rust social login](https://laravel.com/rust/docs/social-login). This crate is a [`Driver`](https://docs.rs/laravel-rust/0.2.0/laravel/auth/social/trait.Driver.html) on the framework's existing extension point. [`laravel-socialite-providers` 0.2.0](https://crates.io/crates/laravel-socialite-providers/0.2.0) covers the other providers and omits Apple.
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.2.0.
+Requires Rust 1.99 or newer and `laravel-rust` 0.2.0. Register the provider in `src/app.rs`:
 
 ```rust
-use laravel::Application;
-
-Application::configure().with_providers(|providers| {
+.with_providers(|providers| {
     providers.add(laravel_socialite_apple::AppleServiceProvider);
-});
+})
 ```
 
 ## Configuration
@@ -52,10 +50,17 @@ pub fn routes(route: &mut Router) {
 ```rust
 use laravel::auth::Auth;
 use laravel::auth::social;
+use laravel::prelude::*;
 use laravel::validation::ValidRequest;
 use laravel_socialite_apple::Callback;
 
-pub async fn apple_callback(auth: Auth<User>, input: ValidRequest<Callback>) -> laravel::Result<Redirect> {
+use crate::http::handlers::{dashboard, login};
+use crate::models::User;
+
+pub async fn apple_callback(
+    auth: Auth<User>,
+    input: ValidRequest<Callback>,
+) -> laravel::Result<Redirect> {
     let profile = match laravel_socialite_apple::callback(input).await {
         Ok(profile) => profile,
         Err(social::Error::Denied) => return Ok(redirect!(login::show)),
@@ -63,7 +68,8 @@ pub async fn apple_callback(auth: Auth<User>, input: ValidRequest<Callback>) -> 
     };
 
     let Some(user) = find_or_create_user(&profile).await? else {
-        return Ok(redirect!(login::show).with("status", "We couldn't confirm your email address."));
+        return Ok(redirect!(login::show)
+            .with("status", "We couldn't confirm your email address."));
     };
     auth.login(&user).remember(true).await?;
 
@@ -71,7 +77,7 @@ pub async fn apple_callback(auth: Auth<User>, input: ValidRequest<Callback>) -> 
 }
 ```
 
-Apple sends the user's name only on their first authorization, so store `profile.name` when you create the account. `laravel_socialite_apple::is_private_email(&profile)` tells you whether the address is an Apple private relay address.
+`find_or_create_user` is the one from the guide. Apple sends the user's name only on their first authorization, so store `profile.name` when you create the account. `laravel_socialite_apple::is_private_email(&profile)` tells you whether the address is an Apple private relay address.
 
 ## The cross-site callback
 
@@ -83,9 +89,15 @@ The callback runs in a new session, since the old session cookie didn't come alo
 
 You don't need to clear the cookie. `AppleServiceProvider` adds the `forget_login` middleware to the `web` group, and it expires `apple_login` on the response to Apple's callback, whether the login worked or failed. To manage the cookie yourself, remove the middleware in `src/app.rs` with `web.remove::<laravel_socialite_apple::forget_login>()`.
 
+## Logging
+
+With `laravel_socialite_apple=debug` in `LOG_LEVEL`, the log follows each login: the redirect and its `redirect_uri`, the callback and whether its login cookie came along, the state check, the token exchange, the ID token check, and the expired cookie.
+
 ## Testing
 
 `social::fake()` doesn't cover Apple's routes. Fake Apple's token and key endpoints with `client::fake()` instead, as `tests/apple.rs` does.
+
+`examples/apple-login` is a small app with this README's code in it, and CI builds it. [docs/manual-test.md](docs/manual-test.md) walks through signing in to it with a real Apple ID. Each week, `.github/workflows/apple-live.yml` checks that Apple's keys parse, that Apple accepts the client secret, and that the crate builds and passes its tests on the newest `laravel-rust`.
 
 Publication to crates.io is disabled.
 
