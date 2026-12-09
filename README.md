@@ -1,8 +1,14 @@
 # laravel-socialite-apple
 
-Sign in with Apple for [Laravel Rust social login](https://laravel.com/rust/docs/social-login). This crate is a [`Driver`](https://docs.rs/laravel-rust/0.2.0/laravel/auth/social/trait.Driver.html) on the framework's existing extension point. [`laravel-socialite-providers` 0.2.0](https://crates.io/crates/laravel-socialite-providers/0.2.0) covers the other providers and omits Apple.
+Sign in with Apple for [Laravel Rust social login](https://laravel.com/rust/docs/social-login). This crate is a [`Driver`](https://docs.rs/laravel-rust/0.3.0/laravel/auth/social/trait.Driver.html) on the framework's existing extension point. [`laravel-socialite-providers` 0.3.0](https://crates.io/crates/laravel-socialite-providers/0.3.0) covers the other providers and omits Apple.
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.2.0. Register the provider in `src/app.rs`:
+Requires Rust 1.99 or newer and `laravel-rust` 0.3.0. Add the crate to `Cargo.toml`:
+
+```toml
+laravel-socialite-apple = "0.2"
+```
+
+0.1.x is for `laravel-rust` 0.2. Then register the provider in `src/app.rs`:
 
 ```rust
 .with_providers(|providers| {
