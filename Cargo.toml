@@ -7,6 +7,7 @@ description = "Sign in with Apple driver for Laravel Rust social login."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/riseno/laravel-socialite-apple"
+homepage = "https://packages.atomesh.io/packages/laravel-socialite-apple"
 keywords = ["laravel", "socialite", "oauth", "apple", "auth"]
 categories = ["web-programming", "authentication"]
 
