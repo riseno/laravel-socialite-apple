@@ -1,6 +1,6 @@
 //! A Laravel app that signs in with Apple the way the README says, to try the crate against Apple
-//! itself. `docs/manual-test.md` shows how to run it. The README's code is in it word for word, in
-//! the modules a Laravel app keeps it in.
+//! itself. `docs/manual-test.md` shows how to run it. The README's setup, routes and callback
+//! handler are in it word for word, in the modules a Laravel app keeps them in.
 //!
 //! Users live in memory until the app stops. With `laravel_socialite_apple=debug` in `LOG_LEVEL`,
 //! the log shows each step of a login.
