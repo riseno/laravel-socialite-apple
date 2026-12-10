@@ -7,22 +7,20 @@
 //! starts the login, and [`callback`] finishes it with the [`Identity`] the session login
 //! consumes, which is [`social::User`].
 
-mod client_secret;
 mod config;
 mod driver;
-mod login;
-mod middleware;
+mod http;
 mod provider;
-mod tokens;
+mod services;
 
 use laravel::auth::social;
 
-pub use client_secret::ClientSecret;
 pub use config::AppleConfig;
 pub use driver::Apple;
-pub use login::{Callback, Identity, callback, is_private_email, redirect};
-pub use middleware::forget_login;
+pub use http::login::{Callback, Identity, callback, is_private_email, redirect};
+pub use http::middleware::forget_login;
 pub use provider::AppleServiceProvider;
+pub use services::client_secret::ClientSecret;
 
 /// Provider name, and the prefix of the `APPLE_*` variables.
 pub const PROVIDER: &str = "apple";

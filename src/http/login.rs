@@ -9,7 +9,7 @@ use serde_json::Value;
 use subtle::ConstantTimeEq;
 use url::{Position, Url};
 
-use crate::tokens::{exchange, verify};
+use crate::services::tokens::{exchange, verify};
 use crate::{Apple, AppleConfig, COOKIE, ClientSecret, INTENDED, PROVIDER, provider_error};
 
 /// What [`COOKIE`] carries from [`redirect`] to [`callback`].
