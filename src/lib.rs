@@ -6,6 +6,10 @@
 //! signed ES256 JWT ([`ClientSecret`]), and binds the ID token to a `nonce`. So [`redirect`]
 //! starts the login, and [`callback`] finishes it with the [`Identity`] the session login
 //! consumes, which is [`social::User`].
+//!
+//! Use [`native_user`] for iOS credentials, or [`exchange_web_code`] when the server already
+//! validated a web callback and deferred the exchange. [`revoke`] accepts a single access
+//! or refresh token for the client that originally received it.
 
 mod config;
 mod driver;
@@ -21,6 +25,7 @@ pub use http::login::{Callback, Identity, callback, is_private_email, redirect};
 pub use http::middleware::forget_login;
 pub use provider::AppleServiceProvider;
 pub use services::client_secret::ClientSecret;
+pub use services::tokens::{AppleClient, RevocationToken, exchange_web_code, native_user, revoke};
 
 /// Provider name, and the prefix of the `APPLE_*` variables.
 pub const PROVIDER: &str = "apple";

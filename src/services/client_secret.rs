@@ -47,7 +47,7 @@ impl ClientSecret {
             &config.key_id,
             &config.private_key,
         ];
-        if required.iter().any(|value| value.is_empty()) {
+        if required.iter().any(|value| value.trim().is_empty()) {
             return Err(not_configured(
                 "set APPLE_CLIENT_ID, APPLE_TEAM_ID, APPLE_KEY_ID, and APPLE_PRIVATE_KEY"
                     .to_owned(),
@@ -56,10 +56,8 @@ impl ClientSecret {
         let pem = if config.private_key.contains("-----BEGIN") {
             config.private_key.clone()
         } else {
-            std::fs::read_to_string(&config.private_key).map_err(|error| {
-                not_configured(format!(
-                    "set APPLE_PRIVATE_KEY to a readable `.p8` file ({error})"
-                ))
+            std::fs::read_to_string(&config.private_key).map_err(|_| {
+                not_configured("set APPLE_PRIVATE_KEY to a readable .p8 file".to_owned())
             })?
         };
         let rng = SystemRandom::new();

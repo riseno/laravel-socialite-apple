@@ -12,9 +12,13 @@ Rust 1.99 or newer and `laravel-rust` 0.3.0. For `laravel-rust` 0.2, use `larave
 
 ## Install
 
+The published [0.2.1 release](https://docs.rs/laravel-socialite-apple/0.2.1/laravel_socialite_apple/) supports the browser flow shown below.
+
 ```toml
 laravel-socialite-apple = "0.2"
 ```
+
+For [native iOS sign-in, deferred web exchange or revocation](#server-operations), use a revision of this fork that includes those operations. Pin the full revision in your application. These calls are absent from the published 0.2.1 API.
 
 ## At a glance
 
@@ -34,11 +38,12 @@ let private_email = laravel_socialite_apple::is_private_email(&profile);
 auth.login(&user).remember(true).await?;
 ```
 
-Every setting, error and public item is in [docs/api.md](docs/api.md), and on [docs.rs](https://docs.rs/laravel-socialite-apple).
+See [docs/api.md](docs/api.md) for all settings, errors and public items in this fork.
 
 ## Contents
 
 - [Setting up](#setting-up)
+- [Server operations](#server-operations)
 - [Adding the routes](#adding-the-routes)
 - [Logging the user in](#logging-the-user-in)
 - [The login cookie](#the-login-cookie)
@@ -50,7 +55,7 @@ Every setting, error and public item is in [docs/api.md](docs/api.md), and on [d
 
 ## Setting up
 
-Register the provider in `src/app.rs`, and give it your Services ID and Sign in with Apple key.
+Register the provider once in the server application's `src/app.rs`.
 
 ```rust
 .with_providers(|providers| {
@@ -58,17 +63,28 @@ Register the provider in `src/app.rs`, and give it your Services ID and Sign in 
 })
 ```
 
+Set these values in the server's ignored `.env` file or deployment secrets. Keep the signing key outside the checkout and all client builds.
+
 ```ini
 APPLE_CLIENT_ID=com.example.web     # the Services ID
 APPLE_TEAM_ID=ABCDE12345
 APPLE_KEY_ID=FGHIJ67890
 APPLE_PRIVATE_KEY=/path/to/AuthKey_FGHIJ67890.p8   # or the PEM contents
-APPLE_REDIRECT_URI=/auth/apple/callback            # optional, this is the default
+APPLE_REDIRECT_URI=/auth/apple/callback            # default for the browser routes
 ```
 
-- In your Apple developer account, create a Services ID and a Sign in with Apple key, and register the callback URL for the Services ID. Apple takes HTTPS URLs only, and not `localhost`.
+- For web sign-in, create a Services ID and a Sign in with Apple key in your Apple developer account. Register the HTTPS callback URL for the Services ID. Apple does not accept `localhost`. For deferred exchange, set `APPLE_REDIRECT_URI` to that exact absolute URL, such as `https://login.example.com/auth/apple/callback`.
+- For iOS alone, set the team ID, key ID and private key. Pass the bundle ID from trusted server configuration. You can omit both web settings.
 - There is no `APPLE_CLIENT_SECRET`. Each token request gets a fresh ES256 JWT, signed with the key and valid for five minutes.
-- Until every variable is set and the key can sign, the Apple routes answer `404`, and the log says what to fix.
+- The browser routes need the Services ID and a working signing key. Missing credentials produce a `404` and a warning.
+
+## Server operations
+
+- [`native_user`](docs/api.md#native-ios) verifies the ID token from AuthenticationServices before exchanging the authorization code. It checks both signed tokens against the iOS bundle ID and the original nonce.
+- [`exchange_web_code`](docs/api.md#deferred-web-exchange) returns a verified profile after your server validates the return, confirms the original Services ID and callback URL, and consumes the attempt. The browser `callback` already exchanges the code.
+- [`revoke`](docs/api.md#revocation) submits one refresh or access token for the client that received it. Your application decides which grants to store and when to revoke them. Only HTTP 200 confirms revocation.
+
+For both sign-in calls, use the exact nonce your server bound to the attempt at launch. Never take the expected nonce from the incoming credentials. Codes are single-use. If verification or exchange fails, the call returns no identity or tokens. Start a new sign-in with a fresh code.
 
 ## Adding the routes
 
@@ -151,25 +167,25 @@ Turn on the crate's debug lines to see where a login stops.
 LOG_LEVEL=info,laravel_socialite_apple=debug
 ```
 
-The log then shows the redirect and its `redirect_uri`, the callback and whether its login cookie came along, the state check, the token exchange, the ID token check, and the expired cookie.
+The debug lines show the redirect, whether the callback carried the login cookie, a successful state check and cookie expiry. Keep credentials and full profiles out of application logs.
 
 ## Testing your app
 
 `social::fake()` doesn't cover Apple's routes, so fake Apple's endpoints with `client::fake()` instead.
 
-[tests/apple.rs](tests/apple.rs) fakes `appleid.apple.com/auth/token` and `appleid.apple.com/auth/keys`, with an ID token signed by a test-only RSA key, and posts the callback the way a browser does.
+[tests/apple.rs](tests/apple.rs) fakes Apple's `/auth/token`, `/auth/keys` and `/auth/revoke` endpoints. It signs ID tokens with test-only RSA keys and posts the encrypted login cookie the way a browser does.
 
 ## Limits
 
-- Apple's keys are fetched on every login, with no cache.
+- Apple's keys are fetched for each signature check, twice for a successful native sign-in.
 - `redirect` doesn't answer an Inertia visit with a `409`, as `social::redirect` does. Link to it with a plain `<a>`, not an Inertia `<Link>`.
 
 ## Testing the crate
 
-The example app and a weekly run against Apple check what the faked tests can't.
+The example app and the optional live checks cover the browser flow and signing setup.
 
 - `examples/apple-login` is a small app with this README's setup, routes and callback handler in it, word for word, and CI builds it. [docs/manual-test.md](docs/manual-test.md) walks through signing in to it with a real Apple ID.
-- Each week, `.github/workflows/apple-live.yml` checks that Apple's keys parse, that Apple accepts the client secret, and that the crate passes its tests on the newest `laravel-rust`.
+- `.github/workflows/apple-live.yml` schedules a weekly check of Apple's keys and the newest `laravel-rust`. It checks the client secret only when the required secrets are set. It does not exercise a live iOS login or revoke a token.
 
 ## License
 

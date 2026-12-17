@@ -1,16 +1,16 @@
-use laravel::auth::social::{self, Driver, Email, Provider, Token};
+use laravel::auth::social::{self, Driver};
 use laravel::cookie::{Cookie, SameSite};
 use laravel::http::Redirect;
 use laravel::session::Session;
-use laravel::time::{SignedDuration, ToSpan};
+use laravel::time::ToSpan;
 use laravel::validation::ValidRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 use url::{Position, Url};
 
-use crate::services::tokens::{exchange, verify};
-use crate::{Apple, AppleConfig, COOKIE, ClientSecret, INTENDED, PROVIDER, provider_error};
+use crate::services::tokens::verified_web;
+use crate::{Apple, AppleConfig, COOKIE, ClientSecret, INTENDED, provider_error};
 
 /// What [`COOKIE`] carries from [`redirect`] to [`callback`].
 #[derive(Serialize, Deserialize)]
@@ -51,11 +51,7 @@ pub async fn redirect(session: Session) -> laravel::Result<Redirect> {
     .same_site(SameSite::None)
     .secure(true);
     let redirect_uri = apple.callback_url();
-    tracing::debug!(
-        redirect_uri,
-        intended = login.intended.as_deref(),
-        "Sending the user to Apple to log in"
-    );
+    tracing::debug!("Sending the user to Apple to log in");
 
     Ok(Redirect::to(Apple.authorize_url())
         .with_query([
@@ -96,9 +92,7 @@ impl Callback {
     fn code(&self) -> Result<&str, social::Error> {
         match (&self.error, &self.code) {
             (Some(error), _) if error == "user_cancelled_authorize" => Err(social::Error::Denied),
-            (Some(error), _) => Err(social::Error::Provider(format!(
-                "Apple returned `{error}` to the callback"
-            ))),
+            (Some(_), _) => Err(provider_error("Apple rejected the login")),
             (None, Some(code)) => Ok(code),
             (None, None) => Err(social::Error::InvalidState),
         }
@@ -150,9 +144,7 @@ pub async fn callback(input: ValidRequest<Callback>) -> Result<Identity, social:
         session.put(INTENDED, path);
     }
 
-    let code = form
-        .code()
-        .inspect_err(|error| tracing::debug!("Apple posted no code: {error}"))?;
+    let code = form.code()?;
     let nonce = login
         .filter(|login| {
             form.state
@@ -165,45 +157,9 @@ pub async fn callback(input: ValidRequest<Callback>) -> Result<Identity, social:
 
     let config = laravel::config();
     let apple = config.section::<AppleConfig>();
-    let tokens = exchange(apple, code).await?;
-    tracing::debug!("Exchanged the code for Apple's tokens");
-    let claims = verify(&tokens.id_token, &apple.client_id, &nonce).await?;
-
-    let id = claims["sub"]
-        .as_str()
-        .filter(|sub| !sub.is_empty())
-        .ok_or_else(|| provider_error("Apple's ID token has no `sub`"))?
-        .to_owned();
-    tracing::debug!(sub = id, "Verified Apple's ID token");
-    let email = claims["email"]
-        .as_str()
-        .filter(|address| !address.is_empty())
-        .map(|address| Email {
-            address: address.to_owned(),
-            verified: flag(&claims["email_verified"]),
-        });
-    let expires_at = tokens.expires_in.and_then(|seconds| {
-        laravel::now()
-            .timestamp()
-            .checked_add(SignedDuration::from_secs(seconds))
-            .ok()
-    });
-
-    Ok(social::User {
-        provider: Provider::new(PROVIDER),
-        id,
-        name: form.name(),
-        nickname: None,
-        email,
-        avatar: None,
-        token: Token {
-            access: tokens.access_token,
-            refresh: tokens.refresh_token,
-            expires_at,
-            scopes: Vec::new(),
-        },
-        raw: claims,
-    })
+    let mut identity = verified_web(apple, &apple.callback_url(), code, &nonce).await?;
+    identity.name = form.name();
+    Ok(identity)
 }
 
 /// `url` as a path, query, and fragment when it's on `origin`'s site, or `None`, so the intended
@@ -226,7 +182,7 @@ pub fn is_private_email(identity: &Identity) -> bool {
 pub type Identity = social::User;
 
 /// Apple sends `email_verified` and `is_private_email` as either `true` or `"true"`.
-fn flag(claim: &Value) -> bool {
+pub(crate) fn flag(claim: &Value) -> bool {
     *claim == true || *claim == "true"
 }
 
@@ -276,7 +232,7 @@ mod tests {
         ));
         assert!(matches!(
             form("state=abc&error=server_error").code(),
-            Err(social::Error::Provider(message)) if message.contains("server_error")
+            Err(social::Error::Provider(message)) if !message.contains("server_error")
         ));
         assert!(matches!(
             form("state=abc").code(),
