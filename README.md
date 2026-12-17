@@ -18,7 +18,7 @@ The published [0.2.1 release](https://docs.rs/laravel-socialite-apple/0.2.1/lara
 laravel-socialite-apple = "0.2"
 ```
 
-For [native iOS sign-in, deferred web exchange or revocation](#server-operations), use a revision of this fork that includes those operations. Pin the full revision in your application. These calls are absent from the published 0.2.1 API.
+Version 0.2.1 predates [native iOS sign-in, deferred web exchange and revocation](#server-operations). If you use these APIs from Git, pin the full commit hash in your application.
 
 ## At a glance
 
@@ -38,7 +38,7 @@ let private_email = laravel_socialite_apple::is_private_email(&profile);
 auth.login(&user).remember(true).await?;
 ```
 
-See [docs/api.md](docs/api.md) for all settings, errors and public items in this fork.
+The [API reference](docs/api.md) lists the available functions, settings and errors.
 
 ## Contents
 
@@ -73,7 +73,7 @@ APPLE_PRIVATE_KEY=/path/to/AuthKey_FGHIJ67890.p8   # or the PEM contents
 APPLE_REDIRECT_URI=/auth/apple/callback            # default for the browser routes
 ```
 
-- For web sign-in, create a Services ID and a Sign in with Apple key in your Apple developer account. Register the HTTPS callback URL for the Services ID. Apple does not accept `localhost`. For deferred exchange, set `APPLE_REDIRECT_URI` to that exact absolute URL, such as `https://login.example.com/auth/apple/callback`.
+- For web sign-in, create a Services ID and a Sign in with Apple key in your Apple developer account. Register the HTTPS callback URL for the Services ID. Apple does not accept `localhost`. For [deferred exchange](docs/api.md#deferred-web-exchange), register a canonical URL such as `https://login.example.com/auth/apple/callback` and set `APPLE_REDIRECT_URI` to exactly that value. Use a lowercase host and omit the default `:443` port.
 - For iOS alone, set the team ID, key ID and private key. Pass the bundle ID from trusted server configuration. You can omit both web settings.
 - There is no `APPLE_CLIENT_SECRET`. Each token request gets a fresh ES256 JWT, signed with the key and valid for five minutes.
 - The browser routes need the Services ID and a working signing key. Missing credentials produce a `404` and a warning.
@@ -145,7 +145,7 @@ pub async fn apple_callback(
 }
 ```
 
-- `callback` returns the same `social::User` that `social::user` does, so the rest of the [social login guide](https://laravel.com/rust/docs/social-login#logging-the-user-in) applies unchanged. `find_or_create_user` is the guide's.
+- `callback` returns the same `social::User` that `social::user` does, so the rest of the [social login guide](https://laravel.com/rust/docs/social-login#logging-the-user-in) applies unchanged. Look up returning users by their Apple subject (`profile.id`). The in-memory example requires a verified email on every login, but a returning user may have no email claim.
 - Apple sends the user's name on their first authorization only, so store `profile.name` when you create the account.
 - `laravel_socialite_apple::is_private_email(&profile)` tells you whether the address is an Apple private relay address.
 - A user who cancels at Apple gets `social::Error::Denied`. The other errors are in [docs/api.md](docs/api.md#errors).

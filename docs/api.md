@@ -1,6 +1,6 @@
 # laravel-socialite-apple reference
 
-Import these items from the crate root, `laravel_socialite_apple`. The [README](../README.md) shows the browser flow. This fork adds `native_user`, `exchange_web_code`, `revoke`, `AppleClient` and `RevocationToken` to the [published 0.2.1 API](https://docs.rs/laravel-socialite-apple/0.2.1/laravel_socialite_apple/).
+Import these items from the crate root, `laravel_socialite_apple`. The [README](../README.md) shows the browser flow. `native_user`, `exchange_web_code`, `revoke`, `AppleClient` and `RevocationToken` were added after [0.2.1](https://docs.rs/laravel-socialite-apple/0.2.1/laravel_socialite_apple/).
 
 - [Items](#items)
 - [Configuration](#configuration)
@@ -69,7 +69,7 @@ The server verifies the supplied ID token before sending the code, then verifies
 
 Use this call when your application handles the web return and waits for confirmation. The ordinary `callback` exchanges the code immediately, so choose one path per attempt.
 
-1. At launch, generate the state and nonce on the server. Bind both values, the Services ID and exact registered callback URL to the attempt on the server. Set `APPLE_REDIRECT_URI` explicitly, for example to `https://login.example.com/auth/apple/callback`. Use the canonical absolute HTTPS URL without credentials or a fragment.
+1. At launch, generate the state and nonce on the server. Bind both values, the Services ID and exact registered callback URL to the attempt on the server. Set `APPLE_REDIRECT_URI` explicitly, for example to `https://login.example.com/auth/apple/callback`. Use a canonical absolute HTTPS URL without credentials or a fragment. The URL must round-trip through `url::Url` unchanged. For example, an explicit `:443` port would be stripped, so the exchange rejects that configuration before contacting Apple.
 2. Validate the return against that attempt, including the posted state. Handle cancellation and errors yourself. Verify that the configured Services ID and callback URL still match those used at launch.
 3. After confirmation, consume the attempt once and pass its original nonce and the returned code as `&str`. The function uses the configured callback URL even if confirmation runs on a different host. It cannot check state or recover a nonce from cookies or the session.
 

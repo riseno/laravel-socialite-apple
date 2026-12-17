@@ -91,7 +91,9 @@ pub async fn revoke(
 /// Exchange a single web code after the caller validates and consumes the original login.
 ///
 /// The caller must match the launch state, Services ID, exact HTTPS callback and original
-/// server-generated nonce. This function does not read a browser cookie or validate state.
+/// server-generated nonce. Set `APPLE_REDIRECT_URI` to the registered absolute HTTPS URL
+/// in canonical form, without credentials, a fragment or the default `:443` port.
+/// This function does not read a browser cookie or validate state.
 ///
 /// # Errors
 ///
@@ -398,7 +400,7 @@ mod live {
 mod transport {
     use laravel::Application;
     use laravel::time::ToSpan;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::time::{Duration, timeout};
 
@@ -429,10 +431,13 @@ mod transport {
         };
         let respond = async {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = [0; 4096];
-            let count = stream.read(&mut buffer).await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
             let method = if path == "keys" { "GET" } else { "POST" };
-            assert!(buffer[..count].starts_with(format!("{method} /auth/{path} ").as_bytes()));
+            assert!(line.starts_with(&format!("{method} /auth/{path} ")));
             if !delay {
                 stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
             }
