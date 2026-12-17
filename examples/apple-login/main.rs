@@ -106,7 +106,6 @@ mod http {
             async fn find_or_create_user(profile: &social::User) -> laravel::Result<Option<User>> {
                 let private_email = laravel_socialite_apple::is_private_email(profile);
                 tracing::info!(
-                    sub = profile.id,
                     email_verified = profile.verified_email().is_some(),
                     private_email,
                     name_posted = profile.name.is_some(),
