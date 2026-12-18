@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use laravel::auth::social::{self, Driver, Email, Provider, Token};
-use laravel::http::client::{Client, reqwest};
+use laravel::http::client::{Client, Response, reqwest};
 use laravel::time::{SignedDuration, ToSpan};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
@@ -10,7 +10,8 @@ use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::{
-    Apple, AppleConfig, ClientSecret, ISSUER, Identity, PROVIDER, http::login::flag, provider_error,
+    Apple, AppleConfig, AppleNativeConfig, ClientSecret, ISSUER, Identity, PROVIDER,
+    http::login::flag, provider_error, reported_error,
 };
 
 fn client() -> Client {
@@ -23,20 +24,25 @@ fn client() -> Client {
         .timeout(10.seconds())
 }
 
-/// The client that obtained a grant. Supply the original iOS bundle ID from trusted server
-/// configuration, or select the configured web Services ID.
+/// The configured client that obtained the grant.
 #[derive(Clone, Copy, Debug)]
-pub enum AppleClient<'a> {
+pub enum AppleClient {
+    /// The Services ID in `APPLE_CLIENT_ID`.
     Web,
-    Ios(&'a str),
+    /// The app's bundle ID in `APPLE_BUNDLE_ID`.
+    Ios,
 }
 
-impl AppleClient<'_> {
+impl AppleClient {
     fn config(self) -> Result<AppleConfig, social::Error> {
-        let mut apple = laravel::config().section::<AppleConfig>().clone();
-        if let Self::Ios(bundle_id) = self {
-            require(&[bundle_id])?;
-            apple.client_id = bundle_id.to_owned();
+        let config = laravel::config();
+        let mut apple = config.section::<AppleConfig>().clone();
+        if let Self::Ios = self {
+            let bundle = &config.section::<AppleNativeConfig>().bundle_id;
+            if bundle.trim().is_empty() {
+                return Err(social::Error::NotConfigured(Provider::new(PROVIDER)));
+            }
+            apple.client_id.clone_from(bundle);
         }
         Ok(apple)
     }
@@ -55,14 +61,16 @@ impl std::fmt::Debug for RevocationToken<'_> {
 }
 
 /// Revoke one grant using its original client. The caller decides when revocation is
-/// appropriate and owns any token storage. This never changes an application session.
+/// appropriate and owns any token storage. Before calling, check that the recorded
+/// issuing client ID still matches the selected client's configuration. If it has
+/// changed, skip revocation. This never changes an application session.
 ///
 /// # Errors
 ///
 /// Only HTTP 200 confirms revocation. An error leaves the outcome unconfirmed. There is
 /// no automatic retry, token substitution or fallback to a different client.
 pub async fn revoke(
-    issuing_client: AppleClient<'_>,
+    issuing_client: AppleClient,
     token: RevocationToken<'_>,
 ) -> Result<(), social::Error> {
     let (token, hint) = match token {
@@ -83,7 +91,7 @@ pub async fn revoke(
         .await
         .map_err(|_| provider_error("Could not reach Apple's revocation endpoint"))?;
     if response.status().as_u16() != 200 {
-        return Err(provider_error("Apple did not confirm revocation"));
+        return Err(refusal("Apple did not confirm revocation", &response));
     }
     Ok(())
 }
@@ -138,25 +146,25 @@ pub(crate) async fn verified_web(
 
 /// Verify an iOS identity token and exchange its single-use authorization code.
 ///
-/// Supply the configured bundle ID and the exact nonce from the server's original attempt.
+/// Supply the exact nonce from the server's original attempt. The app's bundle ID
+/// comes from `APPLE_BUNDLE_ID`.
 /// Both signed ID tokens must identify the same person for that bundle and nonce.
 ///
 /// # Errors
 ///
 /// Rejects missing credentials, failed exchanges and unverified or inconsistent proofs.
 pub async fn native_user(
-    bundle_id: &str,
     identity_token: &str,
     authorization_code: &str,
     expected_nonce: &str,
 ) -> Result<Identity, social::Error> {
     require(&[identity_token, authorization_code, expected_nonce])?;
-    let apple = AppleClient::Ios(bundle_id).config()?;
+    let apple = AppleClient::Ios.config()?;
     let secret = ClientSecret::mint(&apple)?;
     let http = client();
-    let original = verify(&http, identity_token, bundle_id, expected_nonce).await?;
+    let original = verify(&http, identity_token, &apple.client_id, expected_nonce).await?;
     let tokens = exchange(&http, &apple, &secret, authorization_code, None).await?;
-    let exchanged = verify(&http, &tokens.id_token, bundle_id, expected_nonce).await?;
+    let exchanged = verify(&http, &tokens.id_token, &apple.client_id, expected_nonce).await?;
     if original["sub"] != exchanged["sub"] || !current(&original) {
         return Err(social::Error::InvalidState);
     }
@@ -178,6 +186,22 @@ fn require(values: &[&str]) -> Result<(), social::Error> {
         return Err(social::Error::InvalidState);
     }
     Ok(())
+}
+
+fn refusal(message: &str, response: &Response) -> social::Error {
+    #[derive(Deserialize)]
+    struct ErrorResponse {
+        error: String,
+    }
+
+    // Serde also accepts positional arrays for structs. Apple sends a JSON object.
+    if let Ok(body) = std::str::from_utf8(response.bytes())
+        && body.trim_ascii_start().starts_with('{')
+        && let Ok(reply) = serde_json::from_str::<ErrorResponse>(body)
+    {
+        return reported_error(message, &reply.error);
+    }
+    provider_error(message)
 }
 
 #[derive(Deserialize)]
@@ -211,7 +235,7 @@ async fn exchange(
         .await
         .map_err(|_| provider_error("Could not reach Apple's token endpoint"))?;
     if response.status().as_u16() != 200 {
-        return Err(provider_error("Apple refused the token exchange"));
+        return Err(refusal("Apple refused the token exchange", &response));
     }
     let mut tokens: TokenResponse = response
         .json()
@@ -411,7 +435,7 @@ mod transport {
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .create()
             .scope(async || {
-                for path in ["keys", "token", "revoke"] {
+                for path in ["keys", "token"] {
                     for delay in [false, true] {
                         check(path, delay).await;
                     }

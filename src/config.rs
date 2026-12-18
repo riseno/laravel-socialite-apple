@@ -3,6 +3,14 @@ use std::fmt;
 use laravel::config::Section;
 use url::Url;
 
+/// Native iOS settings, independent of the web Services ID.
+#[derive(Clone, Debug, Section)]
+pub struct AppleNativeConfig {
+    /// The app's bundle ID without a team prefix. Required only for iOS.
+    #[env("APPLE_BUNDLE_ID", default = "")]
+    pub bundle_id: String,
+}
+
 /// The Services ID, its callback URL, and the key that signs the client secret.
 ///
 /// The client ID and callback URL read the variables a built-in provider's client reads. Apple has

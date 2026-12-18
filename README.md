@@ -67,6 +67,7 @@ Set these values in the server's ignored `.env` file or deployment secrets. Keep
 
 ```ini
 APPLE_CLIENT_ID=com.example.web     # the Services ID
+APPLE_BUNDLE_ID=com.example.app     # iOS only, without the team prefix
 APPLE_TEAM_ID=ABCDE12345
 APPLE_KEY_ID=FGHIJ67890
 APPLE_PRIVATE_KEY=/path/to/AuthKey_FGHIJ67890.p8   # or the PEM contents
@@ -74,15 +75,15 @@ APPLE_REDIRECT_URI=/auth/apple/callback            # default for the browser rou
 ```
 
 - For web sign-in, create a Services ID and a Sign in with Apple key in your Apple developer account. Register the HTTPS callback URL for the Services ID. Apple does not accept `localhost`. For [deferred exchange](docs/api.md#deferred-web-exchange), register a canonical URL such as `https://login.example.com/auth/apple/callback` and set `APPLE_REDIRECT_URI` to exactly that value. Use a lowercase host and omit the default `:443` port.
-- For iOS alone, set the team ID, key ID and private key. Pass the bundle ID from trusted server configuration. You can omit both web settings.
+- For iOS, set `APPLE_BUNDLE_ID` on the server along with the team ID, key ID and private key. An iOS-only app can omit both web settings. A web-only app can leave the bundle ID empty.
 - There is no `APPLE_CLIENT_SECRET`. Each token request gets a fresh ES256 JWT, signed with the key and valid for five minutes.
 - The browser routes need the Services ID and a working signing key. Missing credentials produce a `404` and a warning.
 
 ## Server operations
 
-- [`native_user`](docs/api.md#native-ios) verifies the ID token from AuthenticationServices before exchanging the authorization code. It checks both signed tokens against the iOS bundle ID and the original nonce.
+- [`native_user(identity_token, authorization_code, expected_nonce)`](docs/api.md#native-ios) verifies the ID token from AuthenticationServices before exchanging the authorization code. It checks both signed tokens against the configured bundle ID and the original nonce.
 - [`exchange_web_code`](docs/api.md#deferred-web-exchange) returns a verified profile after your server validates the return, confirms the original Services ID and callback URL, and consumes the attempt. The browser `callback` already exchanges the code.
-- [`revoke`](docs/api.md#revocation) submits one refresh or access token for the client that received it. Your application decides which grants to store and when to revoke them. Only HTTP 200 confirms revocation.
+- [`revoke`](docs/api.md#revocation) submits one refresh or access token for the client that received it. Before choosing `AppleClient::Ios` or `AppleClient::Web`, check the grant's recorded client ID against the current bundle ID or Services ID, respectively. Skip revocation if they differ. Only HTTP 200 confirms revocation.
 
 For both sign-in calls, use the exact nonce your server bound to the attempt at launch. Never take the expected nonce from the incoming credentials. Codes are single-use. If verification or exchange fails, the call returns no identity or tokens. Start a new sign-in with a fresh code.
 
@@ -148,7 +149,7 @@ pub async fn apple_callback(
 - `callback` returns the same `social::User` that `social::user` does, so the rest of the [social login guide](https://laravel.com/rust/docs/social-login#logging-the-user-in) applies unchanged. Look up returning users by their Apple subject (`profile.id`). The in-memory example requires a verified email on every login, but a returning user may have no email claim.
 - Apple sends the user's name on their first authorization only, so store `profile.name` when you create the account.
 - `laravel_socialite_apple::is_private_email(&profile)` tells you whether the address is an Apple private relay address.
-- A user who cancels at Apple gets `social::Error::Denied`. The other errors are in [docs/api.md](docs/api.md#errors).
+- A callback reporting `user_cancelled_authorize` returns `social::Error::Denied`. Anyone can post an error before the state check. Treat [callback errors](docs/api.md#errors) as untrusted diagnostics.
 
 ## The login cookie
 

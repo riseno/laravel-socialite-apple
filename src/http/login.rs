@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq;
 use url::{Position, Url};
 
 use crate::services::tokens::verified_web;
-use crate::{Apple, AppleConfig, COOKIE, ClientSecret, INTENDED, provider_error};
+use crate::{Apple, AppleConfig, COOKIE, ClientSecret, INTENDED, reported_error};
 
 /// What [`COOKIE`] carries from [`redirect`] to [`callback`].
 #[derive(Serialize, Deserialize)]
@@ -92,7 +92,7 @@ impl Callback {
     fn code(&self) -> Result<&str, social::Error> {
         match (&self.error, &self.code) {
             (Some(error), _) if error == "user_cancelled_authorize" => Err(social::Error::Denied),
-            (Some(_), _) => Err(provider_error("Apple rejected the login")),
+            (Some(error), _) => Err(reported_error("Apple callback reported an error", error)),
             (None, Some(code)) => Ok(code),
             (None, None) => Err(social::Error::InvalidState),
         }
@@ -232,7 +232,7 @@ mod tests {
         ));
         assert!(matches!(
             form("state=abc&error=server_error").code(),
-            Err(social::Error::Provider(message)) if !message.contains("server_error")
+            Err(social::Error::Provider(message)) if message.contains("server_error")
         ));
         assert!(matches!(
             form("state=abc").code(),

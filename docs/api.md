@@ -1,6 +1,6 @@
 # laravel-socialite-apple reference
 
-Import these items from the crate root, `laravel_socialite_apple`. The [README](../README.md) shows the browser flow. `native_user`, `exchange_web_code`, `revoke`, `AppleClient` and `RevocationToken` were added after [0.2.1](https://docs.rs/laravel-socialite-apple/0.2.1/laravel_socialite_apple/).
+Import these items from the crate root, `laravel_socialite_apple`. The [README](../README.md) shows the browser flow. `native_user`, `exchange_web_code`, `revoke`, `AppleNativeConfig`, `AppleClient` and `RevocationToken` were added after [0.2.1](https://docs.rs/laravel-socialite-apple/0.2.1/laravel_socialite_apple/).
 
 - [Items](#items)
 - [Configuration](#configuration)
@@ -17,14 +17,14 @@ Import these items from the crate root, `laravel_socialite_apple`. The [README](
 
 | Item | What it does |
 | --- | --- |
-| `AppleServiceProvider` | Discovers `AppleConfig`, registers `Apple` under `PROVIDER`, and appends `forget_login` to the `web` group |
+| `AppleServiceProvider` | Discovers `AppleConfig` and `AppleNativeConfig`, registers `Apple` under `PROVIDER`, and appends `forget_login` to the `web` group |
 | `Apple` | The social `Driver`: Apple's authorize and token URLs, and the scopes `name email`. Its `user` always fails with `social::Error::Provider`, since the login finishes in `callback` |
 | `redirect(session: Session) -> laravel::Result<Redirect>` | Route handler that mints a client secret to check the key, sets the [login cookie](#the-login-cookie), and redirects to Apple |
 | `callback(input: ValidRequest<Callback>) -> Result<Identity, social::Error>` | Checks the posted `state`, exchanges the code, verifies the ID token, and returns the user. Puts the intended page into the new session |
-| `native_user(bundle_id, identity_token, authorization_code, expected_nonce)` | Checks both iOS ID tokens and returns `Result<Identity, social::Error>` |
+| `native_user(identity_token, authorization_code, expected_nonce)` | Checks both iOS ID tokens and returns `Result<Identity, social::Error>` |
 | `exchange_web_code(code, expected_nonce)` | Exchanges a validated web return's code and returns `Result<Identity, social::Error>` |
 | `revoke(issuing_client, token)` | Revokes one token and returns `Result<(), social::Error>` |
-| `AppleClient` | `Web` for the configured Services ID or `Ios(bundle_id)` for the original iOS client |
+| `AppleClient` | `Web` for the configured Services ID or `Ios` for the configured bundle ID |
 | `RevocationToken` | `Refresh(value)` or `Access(value)`. `Debug` redacts the value |
 | `Callback` | Apple's posted form: `state`, `code`, `id_token` (not used: the exchanged ID token is verified instead), `user` (JSON, first authorization only), `error`. Anyone may post it |
 | `Identity` | Laravel's `social::User` profile. The application resolves a local account before calling `Auth::login`. See [The identity](#the-identity) |
@@ -33,34 +33,36 @@ Import these items from the crate root, `laravel_socialite_apple`. The [README](
 | `ClientSecret` | The ES256 JWT Apple takes as a client secret. `ClientSecret::mint(&AppleConfig)` signs one, `as_str()` returns it, and `Debug` redacts it |
 | `ClientSecret::ALG` | `"ES256"` |
 | `ClientSecret::LIFETIME` | `300` seconds. Apple accepts up to six months, but each secret signs one request made straight away |
-| `AppleConfig` | The configuration section, under [Configuration](#configuration). `Debug` redacts `private_key` |
+| `AppleConfig` | The web settings and shared signing credentials. `Debug` redacts `private_key` |
+| `AppleNativeConfig` | The iOS bundle ID. See [Configuration](#configuration) |
 | `PROVIDER` | `"apple"`: the driver's name, and the prefix of the variables |
 | `COOKIE` | `"apple_login"`: the login cookie's name |
 
 ## Configuration
 
-Register `AppleServiceProvider` once. It loads `AppleConfig` from your server application's environment. See the [example settings](../README.md#setting-up). Keep the signing key outside the repository and client builds. Each exchange or revocation signs a fresh client secret. There is no `APPLE_CLIENT_SECRET`.
+Register `AppleServiceProvider` once. It loads `AppleConfig` and `AppleNativeConfig` from your server application's environment. See the [example settings](../README.md#setting-up). Keep the signing key outside the repository and client builds. Each exchange or revocation signs a fresh client secret. There is no `APPLE_CLIENT_SECRET`.
 
 | Variable | Field | Default | Meaning |
 | --- | --- | --- | --- |
 | `APPLE_CLIENT_ID` | `client_id` | empty | The Services ID, such as `com.example.web` |
+| `APPLE_BUNDLE_ID` | `bundle_id` on `AppleNativeConfig` | empty | The iOS bundle ID, such as `com.example.app`, without the team prefix |
 | `APPLE_TEAM_ID` | `team_id` | empty | The Team ID, the client secret's `iss` |
 | `APPLE_KEY_ID` | `key_id` | empty | The Sign in with Apple key's ID, the client secret's `kid` |
 | `APPLE_PRIVATE_KEY` | `private_key` | empty | The `.p8` key's PEM contents, or the path of the `.p8` file |
 | `APPLE_REDIRECT_URI` | `redirect_uri` | `/auth/apple/callback` | The browser routes can resolve a relative path. Deferred exchange requires the exact absolute HTTPS URL registered for the Services ID |
 
-All flows need the team ID, key ID and private key. Web sign-in and web revocation also need the Services ID. Native calls use the bundle ID for that request only and work with both web variables unset.
+All flows need the team ID, key ID and private key. Web sign-in and web revocation also need the Services ID. Web calls ignore the bundle ID. Native sign-in and revocation require the bundle ID and work with both web variables unset.
 
 ## Native iOS
 
-The iOS app uses AuthenticationServices to present Sign in with Apple and sends the identity token and authorization code to your server. Read the bundle ID (for example, `com.example.app`, without a team prefix) from trusted server configuration. Never select the client from submitted fields or token claims.
+The iOS app uses AuthenticationServices to present Sign in with Apple and sends the identity token and authorization code to your server. `native_user` reads the bundle ID from `AppleNativeConfig`. Never select the client from submitted fields or token claims.
 
-Have the server generate a nonce for the attempt. Pass the exact value the app sent to Apple, retrieved from that server-side attempt. Never derive the expected value from the incoming token. The four arguments are borrowed strings (`&str`).
+Have the server generate a nonce for the attempt. Pass the exact value the app sent to Apple, retrieved from that server-side attempt. Never derive the expected value from the incoming token. All three arguments are borrowed strings (`&str`).
 
 ```rust
 use laravel_socialite_apple::native_user;
 
-let profile = native_user(bundle_id, identity_token, authorization_code, expected_nonce).await?;
+let profile = native_user(identity_token, authorization_code, expected_nonce).await?;
 ```
 
 The server verifies the supplied ID token before sending the code, then verifies the exchanged ID token. Both must match the bundle ID and nonce, and their subjects must match exactly. The original must still be valid when the exchange and key checks finish. No browser cookie, session or callback URL is required.
@@ -85,15 +87,17 @@ Web and native codes are single-use. A failed exchange or verification returns n
 
 Your application controls token storage, retention and when to revoke. If you keep a grant, protect its credentials and record the issuing client ID alongside it. Keep credentials and full profiles out of logs and client responses.
 
-For an iOS refresh token, retrieve the original bundle ID and token from trusted server records. Both values are `&str`.
+The token alone cannot tell the crate which client received it. Before choosing `AppleClient::Ios`, check that the recorded ID matches the current `APPLE_BUNDLE_ID`. Before choosing `AppleClient::Web`, check it against the current `APPLE_CLIENT_ID`. Skip revocation if the IDs differ.
+
+For a matching iOS grant, pass the refresh token as `&str`.
 
 ```rust
 use laravel_socialite_apple::{AppleClient, RevocationToken, revoke};
 
-revoke(AppleClient::Ios(bundle_id), RevocationToken::Refresh(token)).await?;
+revoke(AppleClient::Ios, RevocationToken::Refresh(token)).await?;
 ```
 
-For a web grant, use `AppleClient::Web` only when `APPLE_CLIENT_ID` matches the recorded Services ID. Use `RevocationToken::Access(token)` for an access token from either client. The call sends one token and never changes clients, substitutes another token or modifies local accounts or sessions.
+Use `RevocationToken::Access(token)` for an access token from either client. The call sends one token and never retries, changes clients, substitutes another token or modifies local accounts or sessions.
 
 Only HTTP 200 returns `Ok(())`, including an empty response for an already invalidated token. A timeout, connection failure or any other status, including 204 or a refusal with `invalid_grant`, leaves revocation unconfirmed.
 
@@ -117,10 +121,14 @@ Laravel maps each `social::Error` to the following HTTP status when propagated f
 
 | Error | Status | When |
 | --- | --- | --- |
-| `NotConfigured` | 404 | Required credentials are missing, the key cannot sign, or the deferred callback URL is missing or invalid |
-| `Denied` | 403 | The user cancelled at Apple (`error=user_cancelled_authorize`) |
+| `NotConfigured` | 404 | Required credentials are missing, the iOS bundle ID is missing or blank on a native call, the key cannot sign, or the deferred callback URL is missing or invalid |
+| `Denied` | 403 | The callback reported `error=user_cancelled_authorize` |
 | `InvalidState` | 403 | Missing login cookie, incorrect state, missing code, blank input, missing or mismatched nonce, conflicting native subjects, or the original token expired during exchange |
 | `Provider` | 502 | Other Apple errors, failed provider requests, invalid responses or signing keys, other ID token verification failures, or unconfirmed revocation after sending |
+
+Only recognized Apple or OAuth error codes appear in `Provider` messages, for example `Apple refused the token exchange (invalid_grant)`. A refused exchange or unconfirmed revocation includes a code only if the response is a JSON object with a single top-level `error` string. Unknown codes and malformed responses leave the message generic. The crate never includes `error_description`.
+
+Anyone can post a callback. `callback` reads the form's `error` before checking `state`, so even a recognized code such as `server_error` is an untrusted report. Use it only for diagnostics.
 
 ## What Apple is sent
 
