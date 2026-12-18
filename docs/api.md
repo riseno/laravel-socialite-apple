@@ -1,6 +1,6 @@
 # laravel-socialite-apple reference
 
-Import these items from the crate root, `laravel_socialite_apple`. The [README](../README.md) shows the browser flow. `native_user`, `exchange_web_code`, `revoke`, `AppleNativeConfig`, `AppleClient` and `RevocationToken` were added after [0.2.1](https://docs.rs/laravel-socialite-apple/0.2.1/laravel_socialite_apple/).
+Import these items from the crate root, `laravel_socialite_apple`. The [README](../README.md) shows the browser flow. `native_user`, `exchange_web_code`, `revoke`, `AppleNativeConfig`, `AppleClient` and `RevocationToken` were added in 0.3.0.
 
 - [Items](#items)
 - [Configuration](#configuration)

@@ -5,8 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+Released on 2026-12-18.
+
 ### Added
+- `native_user` signs in an iOS app from the identity token and authorization code; set the bundle ID with the new `APPLE_BUNDLE_ID` variable.
+- `exchange_web_code` exchanges a web authorization code later, outside the callback.
+- `revoke` revokes a token, with `AppleClient` and `RevocationToken`.
 - Added the packages.atomesh.io page as the crate's homepage on crates.io.
+
+### Changed
+- Calls to Apple time out after 10 seconds and follow no redirects or retries; the JWK checks are stricter. Apple's error code is kept in errors, but no other response text or user identifiers are logged.
+
+### Upgrading
+- Errors for Apple failures now carry only Apple's error code. `redirect` and `callback` are unchanged.
+
+Thanks to @x-dragos (Dragos Burciu) for the native sign-in, exchange and revocation work (#1).
 
 ## [0.2.1] - 2026-12-10
 
@@ -23,7 +38,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 First release: Sign in with Apple for `laravel-rust` 0.2.0.
 
-[Unreleased]: https://github.com/riseno/laravel-socialite-apple/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/riseno/laravel-socialite-apple/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/riseno/laravel-socialite-apple/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/riseno/laravel-socialite-apple/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/riseno/laravel-socialite-apple/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/riseno/laravel-socialite-apple/releases/tag/v0.1.0

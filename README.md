@@ -12,13 +12,9 @@ Rust 1.99 or newer and `laravel-rust` 0.3.0. For `laravel-rust` 0.2, use `larave
 
 ## Install
 
-The published [0.2.1 release](https://docs.rs/laravel-socialite-apple/0.2.1/laravel_socialite_apple/) supports the browser flow shown below.
-
 ```toml
-laravel-socialite-apple = "0.2"
+laravel-socialite-apple = "0.3"
 ```
-
-Version 0.2.1 predates [native iOS sign-in, deferred web exchange and revocation](#server-operations). If you use these APIs from Git, pin the full commit hash in your application.
 
 ## At a glance
 
