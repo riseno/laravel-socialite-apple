@@ -22,17 +22,17 @@ cd examples/apple-login
 cargo run --example apple-login -- key:generate
 ```
 
-That creates `examples/apple-login/.env` from `.env.example`, with a new `APP_KEY`. Put the `.p8` file in `examples/apple-login/`, and fill in `.env`, with your hostname in `APP_URL` and the Services ID (not the App ID) as the client ID:
+That creates `examples/apple-login/.env` from `.env.example` with a new `APP_KEY`. Keep the `.p8` file outside the checkout and give only the server access. Set `APPLE_PRIVATE_KEY` to its absolute path. Set `APP_URL` to your public HTTPS origin and `APPLE_CLIENT_ID` to the Services ID.
 
 ```ini
 APP_URL=https://apple-test.example.com
 APPLE_CLIENT_ID=com.example.web
 APPLE_TEAM_ID=...
 APPLE_KEY_ID=...
-APPLE_PRIVATE_KEY=./AuthKey_<Key ID>.p8
+APPLE_PRIVATE_KEY=/secure/keys/AuthKey_ABCDE12345.p8
 ```
 
-Git ignores `.env` and `AuthKey_*.p8`. Then start the app, which listens on `127.0.0.1:8000`:
+Keep `.env` private. Start the app on `127.0.0.1:8000` with the following command.
 
 ```sh
 cargo run --example apple-login
@@ -76,12 +76,10 @@ The request lines show the method, status, and path. The `DEBUG` and `INFO` line
 
 ```text
 GET     302  /auth/apple/redirect
-DEBUG laravel_socialite_apple: Sending the user to Apple to log in redirect_uri="https://apple-test.example.com/auth/apple/callback"
+DEBUG laravel_socialite_apple: Sending the user to Apple to log in
 DEBUG laravel_socialite_apple: Apple posted the callback login_cookie=true
 DEBUG laravel_socialite_apple: The posted state matches the login cookie
-DEBUG laravel_socialite_apple: Exchanged the code for Apple's tokens
-DEBUG laravel_socialite_apple: Verified Apple's ID token sub="…"
-INFO  apple_login::http::handlers::social: Logging in with Apple sub="…" email_verified=true private_email=false name_posted=true
+INFO  apple_login::http::handlers::social: Logging in with Apple email_verified=true private_email=false name_posted=true
 DEBUG laravel_socialite_apple: Expired the login cookie
 POST    302  /auth/apple/callback
 GET     200  /dashboard
@@ -90,10 +88,10 @@ GET     200  /dashboard
 How each case differs:
 
 - **First login**: `name_posted=true`, and the dashboard shows the name.
-- **Returning login**: `name_posted=false`, and the same `sub` as the first login.
+- **Returning login**: `name_posted=false`. Check the original account on the dashboard.
 - **Hide My Email**: `private_email=true`.
-- **Cancelled login**: after `login_cookie=true`, `Apple posted no code: The login was cancelled.`, then `Expired the login cookie`, `POST 302 /auth/apple/callback`, and `GET 200 /`.
-- **Return-to page**: it starts with `GET 302 /return-to`, the redirect line adds `intended="https://apple-test.example.com/return-to"`, and it ends with `GET 200 /return-to`.
+- **Cancelled login**: after `login_cookie=true`, expect `Expired the login cookie`, `POST 302 /auth/apple/callback`, and `GET 200 /`.
+- **Return-to page**: it starts with `GET 302 /return-to`, and ends with `GET 200 /return-to`.
 
 ### When a step fails
 
@@ -103,6 +101,5 @@ How each case differs:
 | Apple's page says the redirect URL or client is invalid | The Services ID's domain or return URL doesn't match section 1 exactly, or `APPLE_CLIENT_ID` isn't the Services ID. |
 | `login_cookie=false`, then `POST 403 /auth/apple/callback` | The browser left `apple_login` off Apple's POST, which is what this run tests, or the login took over 15 minutes. Note the browser and version. |
 | `login_cookie=true` but no `state matches`, then a `403` | The posted state belongs to another login, as with two sign-in tabs at once. |
-| `ERROR` `Apple refused the token exchange with HTTP 400: {"error":"invalid_client"}` | Apple rejected the client secret: the Team ID, the Key ID, the `.p8` key, or a client ID that isn't the Services ID. |
-| `ERROR` `… {"error":"invalid_grant" …}` | The code expired or was used already, or the return URL doesn't match the one the login started with. |
-| An `ERROR` about Apple's ID token | Verification failed. Keep the log for a bug report. |
+| `Apple refused the token exchange` | Check the Team ID, Key ID, signing key, Services ID and exact registered return URL. Retry with a fresh login because codes expire and work only once. |
+| An `ERROR` about Apple's ID token | Verification failed. Report the failing step and status without sharing login URLs, identity data or credentials. |
