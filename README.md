@@ -4,16 +4,18 @@ Sign in with Apple for [Laravel Rust social login](https://laravel.com/rust/docs
 
 ## Why
 
-Apple's login doesn't fit `social::redirect` and `social::user`: it posts the callback as a cross-site form, needs a client secret signed for each token request, and binds the ID token to a nonce. [`laravel-socialite-providers` 0.3.0](https://crates.io/crates/laravel-socialite-providers/0.3.0) covers the other providers and omits Apple. This crate adds the [`Driver`](https://docs.rs/laravel-rust/0.3.0/laravel/auth/social/trait.Driver.html) and the two routes Apple needs, and hands back the same `social::User` as the other providers.
+Apple's login doesn't fit `social::redirect` and `social::user`: it posts the callback as a cross-site form, needs a client secret signed for each token request, and binds the ID token to a nonce. [`laravel-socialite-providers` 0.4.0](https://crates.io/crates/laravel-socialite-providers/0.4.0) covers the other providers and omits Apple. This crate adds the [`Driver`](https://docs.rs/laravel-rust/0.4.0/laravel/auth/social/trait.Driver.html) and the two routes Apple needs, and hands back the same `social::User` as the other providers.
 
 ## Requirements
 
-Rust 1.99 or newer and `laravel-rust` 0.3.0. For `laravel-rust` 0.2, use `laravel-socialite-apple = "0.1"`.
+Rust 1.99 or newer and `laravel-rust` 0.4.0. For `laravel-rust` 0.3, use `laravel-socialite-apple = "0.3"`; for 0.2, use `"0.1"`.
+
+Remember-me logins made on laravel-rust 0.3 have no expiry date in 0.4, so remembered users sign in again once their sessions expire.
 
 ## Install
 
 ```toml
-laravel-socialite-apple = "0.3"
+laravel-socialite-apple = "0.4"
 ```
 
 ## At a glance
