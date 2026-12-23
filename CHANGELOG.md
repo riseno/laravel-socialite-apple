@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
+### Changed
+- Supports laravel-rust 0.5.0 (`=0.5.0`). No API changes; nothing else was forced. 0.5.0's breaking changes (job dispatch returning an `Option`, `retry_on_lost_connection` removed, new `App` fields) don't touch the crate, which writes nothing to a database.
+
+### Upgrading
+- Use `laravel-socialite-apple = "0.4"` on laravel-rust 0.4.
+
 ## [0.4.0] - 2026-12-20
 
 ### Changed
@@ -47,7 +55,9 @@ Thanks to @x-dragos (Dragos Burciu) for the native sign-in, exchange and revocat
 
 First release: Sign in with Apple for `laravel-rust` 0.2.0.
 
-[Unreleased]: https://github.com/riseno/laravel-socialite-apple/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/riseno/laravel-socialite-apple/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/riseno/laravel-socialite-apple/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/riseno/laravel-socialite-apple/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/riseno/laravel-socialite-apple/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/riseno/laravel-socialite-apple/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/riseno/laravel-socialite-apple/compare/v0.1.0...v0.2.0
